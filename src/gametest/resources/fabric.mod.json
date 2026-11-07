@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "hyfuse-gametest",
+  "version": "1.0.4",
+  "name": "HyFuse client game tests",
+  "description": "Headless client game tests for HyFuse. Runs a real client and integrated server offline, so behaviour that only exists at runtime can be observed instead of only read.",
+  "authors": ["HyFuse project"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "fabric-client-gametest": [
+      "com.hyfuse.gametest.RailHarnessGameTest",
+      "com.hyfuse.gametest.McpLoopbackGameTest",
+      "com.hyfuse.gametest.WorldMutationGameTest",
+      "com.hyfuse.gametest.SurvivalReflexGameTest",
+      "com.hyfuse.gametest.WorkerLaneGameTest"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.19.5",
+    "minecraft": "~26.2",
+    "java": ">=25",
+    "fabric-api": "*",
+    "hyfuse": "*"
+  }
+}

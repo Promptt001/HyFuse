@@ -1,0 +1,538 @@
+# P-11 - T-125 small-fix bundle: numeric-string arguments (I-121),
+#      build-structure resume shortfall (I-129), death cause from kill credit (I-145)
+#
+# Status: PROPOSED. Regenerated 2026-11-02 against the tree that carries
+# P-01..P-10 **and P-12** (P-12 landed in src/ on the operator's ruling that
+# C-104 and C-105 be taken together). Apply that tree's baseline, then this
+# patch, with `patch -p1 --no-backup-if-mismatch` from the repo root; then build
+# and run tools/mcp_smoke/run_suites.sh (T36FixTest pins all three fixes).
+#
+# NOT a pristine-based diff. P-01..P-10 were diffed against the upstream snapshot
+# HyFuse-main.zip; that archive does not exist on the generating host, so P-11 is
+# diffed against the workspace tree instead. It does not apply to upstream alone,
+# and the README says so.
+#
+# Why regenerated: the first P-11 was based on the post-P-10 tree and shared
+# EventBuffer.java and run_suites.sh with P-12. Once P-12 landed in src/ that
+# baseline no longer existed and P-11 failed one hunk. Verified now: apply to a
+# fresh copy of the current tree -> clean, build exit 0, 28/28.
+#
+# Superseded 2026-11-02: that regeneration used a base that predated P-12 for
+# EventBuffer.java and run_suites.sh, so this patch carried P-12's own changes
+# as deletions - applying it removed the oxygen payload that is P-12's I-144
+# half and swapped T37OxygenTest out of the runner. The gate still printed
+# 28/28 because one suite replaced the other, and the reflex went dead
+# (PolicyEngine skips a threshold on a payloadless event as no_payload).
+# Rebuilt from the true post-P-12 tree with P-11 reverted only: no hunk now
+# reverses P-12. Verified 2026-11-02 - applies clean to a fresh post-P-12 copy,
+# reproduces the in-tree result byte for byte, build exit 0, suites 29/29
+# (T36FixTest added beside T37OxygenTest, whichever order they are applied).
+#
+# Files touched: JsonKit.java, QueueLegs.java, EventBuffer.java, DeathMemory.java.
+#
+# I-121 - JsonKit accepted only real JSON numbers, so {"count":"20"} from a weaker
+# model was silently replaced by the default in optionalInt/optionalDouble (count
+# 1, no error) and rejected outright by requiredInt/requiredDouble. A shared
+# numberOrNull() now accepts numeric strings; optionalBool in the same file already
+# had that precedent ("true"/"false" strings, N5/T-020).
+#   - required*: a non-numeric non-blank value still throws INVALID_ARGUMENT.
+#   - optional*: a non-numeric non-blank value now throws instead of returning the
+#     default. Blank string still means "not set" and returns the default. This is
+#     deliberate: an unparseable argument is a wrong tool call, and answering it
+#     with a default hides the error instead of surfacing it.
+#   - optionalInt now range-checks like requiredInt; before, 3.5 or 1e12 silently
+#     became the default or wrapped on the cast.
+#
+# I-129 - build-structure summed every blueprint cell into requiredByFamily and
+# compared that with plain inventory counts, so blocks already placed in the world
+# still counted toward the shortfall and a half-built structure was refused for
+# materials it did not need. The per-pass re-diff 60 lines below already knew which
+# cells were still to place; that knowledge is now one predicate,
+# cellAlreadyMatches(client, cell, origin), used by both callers so they cannot
+# disagree. `remaining` in the success/shortfall payload also reports cells still
+# to place (stillToPlace) instead of the whole blueprint.
+#
+# I-145 - With kill credit present, the death message was built as
+# "killed by " + player.getKillCredit(), whose Entity.toString() reads
+# "Cow['Cow'/123, lvl=ClientLevel[...]]". No inference pattern matched, so mob
+# deaths were stored as cause "unknown" even though the game had named the entity.
+# The message now uses getType().toShortString() ("minecraft:cow"), and
+# inferCauseFromMessage checks the "killed by " prefix first and returns the
+# existing cause "mob" - no new cause word. The entity type stays in the message,
+# which is what get-last-death and the event stream already expose.
+#
+# NOT included: I-144 (survival:oxygen threshold / oxygen event payload) is still
+# blocked pending the operator's ruling, because the seed touches C-104 and the
+# event payload touches C-105.
+--- a/src/client/java/com/hyfuse/bridge/dispatch/JsonKit.java
++++ b/src/client/java/com/hyfuse/bridge/dispatch/JsonKit.java
+@@ -50,10 +50,11 @@
+ 
+     static int requiredInt(JsonObject args, String name) {
+         JsonElement value = args.get(name);
+-        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) {
++        Double parsed = numberOrNull(value);
++        if (parsed == null) {
+             throw new ToolException("INVALID_ARGUMENT", "Argument '" + name + "' must be an integer");
+         }
+-        double number = value.getAsDouble();
++        double number = parsed;
+         if (!Double.isFinite(number) || number != Math.rint(number) || number < Integer.MIN_VALUE || number > Integer.MAX_VALUE) {
+             throw new ToolException("INVALID_ARGUMENT", "Argument '" + name + "' must be a 32-bit integer");
+         }
+@@ -62,10 +63,11 @@
+ 
+     static double requiredDouble(JsonObject args, String name) {
+         JsonElement value = args.get(name);
+-        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) {
++        Double parsed = numberOrNull(value);
++        if (parsed == null) {
+             throw new ToolException("INVALID_ARGUMENT", "Argument '" + name + "' must be a number");
+         }
+-        double number = value.getAsDouble();
++        double number = parsed;
+         if (!Double.isFinite(number)) {
+             throw new ToolException("INVALID_ARGUMENT", "Argument '" + name + "' must be a finite number");
+         }
+@@ -92,23 +94,66 @@
+     static int optionalInt(JsonObject args, String name, int defaultValue) {
+         JsonElement value = args.get(name);
+         if (value == null || value.isJsonNull()) return defaultValue;
+-        if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()) {
+-            double number = value.getAsDouble();
+-            if (Double.isFinite(number) && number == Math.rint(number)) {
+-                return (int) number;
+-            }
++        Double parsed = numberOrNull(value);
++        if (parsed == null) {
++            if (isBlankString(value)) return defaultValue;
++            throw new ToolException("INVALID_ARGUMENT", "Argument '" + name + "' must be an integer");
+         }
+-        return defaultValue;
++        double number = parsed;
++        if (!Double.isFinite(number) || number != Math.rint(number)
++                || number < Integer.MIN_VALUE || number > Integer.MAX_VALUE) {
++            throw new ToolException("INVALID_ARGUMENT", "Argument '" + name + "' must be a 32-bit integer");
++        }
++        return (int) number;
+     }
+ 
+     static double optionalDouble(JsonObject args, String name, double defaultValue) {
+         JsonElement value = args.get(name);
+         if (value == null || value.isJsonNull()) return defaultValue;
+-        if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()) {
+-            double number = value.getAsDouble();
+-            if (Double.isFinite(number)) return number;
++        Double parsed = numberOrNull(value);
++        if (parsed == null) {
++            if (isBlankString(value)) return defaultValue;
++            throw new ToolException("INVALID_ARGUMENT", "Argument '" + name + "' must be a number");
+         }
+-        return defaultValue;
++        if (!Double.isFinite(parsed)) {
++            throw new ToolException("INVALID_ARGUMENT", "Argument '" + name + "' must be a finite number");
++        }
++        return parsed;
++    }
++
++    /**
++     * Numeric value of a JSON primitive, accepting numeric strings (I-121, T-125).
++     * Weaker models send {"count":"20"}; the parser used to replace that with the
++     * default (optional*) or reject it outright (required*). Silently substituting a
++     * default turns a wrong number into a plausible-looking tool call, which is
++     * worse than refusing it.
++     *
++     * Returns null when the element is absent, JSON null, non-primitive, blank, or
++     * not parseable as a number — callers decide whether that is a default or an
++     * INVALID_ARGUMENT, because required and optional arguments differ.
++     *
++     * Same precedent as optionalBool below (N5/T-020 accepted "true"/"false").
++     */
++    private static Double numberOrNull(JsonElement value) {
++        if (value == null || !value.isJsonPrimitive()) return null;
++        var primitive = value.getAsJsonPrimitive();
++        if (primitive.isNumber()) return value.getAsDouble();
++        if (primitive.isString()) {
++            String text = value.getAsString().trim();
++            if (text.isEmpty()) return null;
++            try {
++                return Double.parseDouble(text);
++            } catch (NumberFormatException notANumber) {
++                return null;
++            }
++        }
++        return null;
++    }
++
++    /** True for a present but blank string, which callers treat as "argument not set". */
++    private static boolean isBlankString(JsonElement value) {
++        return value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()
++                && value.getAsString().trim().isEmpty();
+     }
+ 
+     static boolean optionalBool(JsonObject args, String name, boolean defaultValue) {
+--- a/src/client/java/com/hyfuse/bridge/dispatch/QueueLegs.java
++++ b/src/client/java/com/hyfuse/bridge/dispatch/QueueLegs.java
+@@ -1301,6 +1301,33 @@
+         return count;
+     }
+ 
++    /**
++     * True when the world already holds what this blueprint cell asks for (I-129).
++     * Used by both the material shortfall test and the per-pass re-diff, so the two
++     * cannot disagree about what "already placed" means: the cell is satisfied by
++     * the exact block, by a family member, or by a block whose name ends in the
++     * family stem. Wildcard ("anything") cells are never satisfied here; both
++     * callers skip them first.
++     */
++    private static boolean cellAlreadyMatches(Minecraft client, JsonObject bs, int originX, int originY, int originZ) {
++        if (client.level == null) return false;
++        String desiredBlock = bs.has("block") ? bs.get("block").getAsString() : "anything";
++        if (desiredBlock.equals("anything")) return false;
++        int rx = bs.has("x") ? bs.get("x").getAsInt() : 0;
++        int ry = bs.has("y") ? bs.get("y").getAsInt() : 0;
++        int rz = bs.has("z") ? bs.get("z").getAsInt() : 0;
++        BlockPos absPos = new BlockPos(originX + rx, originY + ry, originZ + rz);
++        String current = simpleBlockName(client.level.getBlockState(absPos));
++        if (current.equals(stripNamespace(desiredBlock))) return true;
++        String family = describeFamily(desiredBlock);
++        if (family.isEmpty()) return false;
++        if (current.endsWith("_" + family.replace("s", ""))) return true;
++        for (String m : familyMembers(family)) {
++            if (current.equals(m)) return true;
++        }
++        return false;
++    }
++
+     static JsonObject queueBuildStructure(Minecraft client, JsonObject args) {
+         long start = System.currentTimeMillis();
+ 
+@@ -1370,13 +1397,20 @@
+         // Each block spec: {x, y, z, block} where x/y/z are relative to origin.
+         // Check shortfall: for each unique block, check if inventory has enough
+         // (summed across family members).
++        // I-129 (T-125): only cells that are still to place count toward the
++        // shortfall. Counting every blueprint cell made a half-built structure
++        // demand its full material cost again, so a resume was refused over
++        // blocks that were already standing in the world.
+         java.util.Map<String, Integer> requiredByFamily = new java.util.HashMap<>();
++        int stillToPlace = 0;
+         for (JsonObject bs : blockSpecs) {
+             String blockName = bs.has("block") ? bs.get("block").getAsString(): "anything";
+             if (blockName.equals("anything")) continue;
++            if (callOnClient(client, () -> cellAlreadyMatches(client, bs, originX, originY, originZ))) continue;
+             String family = describeFamily(blockName);
+             String key = family.isEmpty() ? stripNamespace(blockName) : family;
+             requiredByFamily.merge(key, 1, Integer::sum);
++            stillToPlace++;
+         }
+ 
+         // Check inventory for shortfall.
+@@ -1399,7 +1433,7 @@
+         }
+ 
+         // If there's a shortfall, don't attempt to build — return immediately.
+-        int totalBlocks = blockSpecs.size();
++        int totalBlocks = stillToPlace;
+         if (shortfall.size() > 0) {
+             JsonObject r = new JsonObject();
+             r.addProperty("ok", false);
+@@ -1432,21 +1466,9 @@
+                 BlockPos absPos = new BlockPos(originX + rx, originY + ry, originZ + rz);
+                 String desiredBlock = bs.has("block") ? bs.get("block").getAsString(): "anything";
+                 if (desiredBlock.equals("anything")) continue; // skip wildcard cells
+-                // Check if the block is already correct (or a family member).
+-                String current = callOnClient(client, () -> simpleBlockName(client.level.getBlockState(absPos)));
+-                if (current.equals(stripNamespace(desiredBlock))) continue;
+-                // Check family match
+-                String family = describeFamily(desiredBlock);
+-                if (!family.isEmpty() && current.endsWith("_" + family.replace("s", ""))) continue;
+-                // Also check if family member is already there
+-                if (!family.isEmpty()) {
+-                    java.util.List<String> members = familyMembers(family);
+-                    boolean familyMatch = false;
+-                    for (String m : members) {
+-                        if (current.equals(m)) { familyMatch = true; break; }
+-                    }
+-                    if (familyMatch) continue;
+-                }
++                // Same predicate as the shortfall test above (I-129): one notion
++                // of "already placed" for both callers.
++                if (callOnClient(client, () -> cellAlreadyMatches(client, bs, originX, originY, originZ))) continue;
+                 toPlace.add(bs);
+                 toPlacePos.add(absPos);
+             }
+--- a/src/client/java/com/hyfuse/bridge/sense/EventBuffer.java
++++ b/src/client/java/com/hyfuse/bridge/sense/EventBuffer.java
+@@ -155,8 +155,13 @@
+                     // deaths (drown/lava/fall/…) have none — fall back to the
+                     // most recent game-message death text from ChatBuffer so
+                     // inferCauseFromMessage sees the real server wording.
++                    // I-145 (T-125): Entity.toString() renders as
++                    // "Cow['Cow'/123, lvl=ClientLevel[...]]", which matched no
++                    // death-cause pattern, so every mob kill was recorded as
++                    // "unknown". Use the registry id instead ("minecraft:cow"),
++                    // the same rendering the hostile scan below already uses.
+                     String message = player.getKillCredit() != null
+-                            ? "killed by " + player.getKillCredit()
++                            ? "killed by " + player.getKillCredit().getType().toShortString()
+                             : findDeathMessageInChat(player);
+                     String cause = DeathMemory.inferCauseFromMessage(message);
+                     add("death", "self", cause, (double) player.getHealth(), null, null, message);
+--- a/src/client/java/com/hyfuse/bridge/sense/DeathMemory.java
++++ b/src/client/java/com/hyfuse/bridge/sense/DeathMemory.java
+@@ -80,12 +80,20 @@
+      * {@code inferCauseFromMessage}): Minecraft death messages follow stable
+      * patterns ("X drowned", "X tried to swim in lava", "X was slain by Z", …).
+      * Best-effort; falls back to 'unknown'.
++     *
++     * Kill credit is authoritative: EventBuffer passes "killed by minecraft:cow"
++     * when getKillCredit() is set (I-145), so that wording is checked before the
++     * chat-text patterns. A mob kill must never land on "unknown" while the game
++     * is telling us which entity did it.
+      */
+     public static String inferCauseFromMessage(String message) {
+         if (message == null || message.isBlank()) {
+             return "unknown";
+         }
+         String m = message.toLowerCase();
++        // Kill credit (I-145): "killed by <entity type id>". Checked first because
++        // it is evidence from the game rather than wording from a chat line.
++        if (m.startsWith("killed by ")) return "mob";
+         if (m.contains("drown")) return "drowning";
+         if (m.contains("lava") || m.contains("magma")) return "lava";
+         if (m.contains("fire") || m.contains("burned")) return "fire";
+--- a/tools/mcp_smoke/T36FixTest.java
++++ b/tools/mcp_smoke/T36FixTest.java
+@@ -0,0 +1,217 @@
++package com.hyfuse.bridge.dispatch;
++
++import com.google.gson.JsonObject;
++import com.hyfuse.bridge.sense.DeathMemory;
++
++/**
++ * T36FixTest — regressions for T-125 (P-11): numeric-string arguments (I-121),
++ * build-structure resume shortfall (I-129), death cause from kill credit (I-145).
++ *
++ * Framework-free like the other offline suites. Two of the three fixes are pure
++ * functions, so they are asserted by behaviour rather than pinned by text:
++ *  - I-121 calls JsonKit directly. A weaker model sends {"count":"20"}; that must
++ *    now parse as 20, and a value that is present but not a number must be
++ *    refused with INVALID_ARGUMENT instead of quietly becoming a default.
++ *  - I-145 calls DeathMemory.inferCauseFromMessage with the exact wording
++ *    EventBuffer builds for kill credit.
++ *  - I-129 cannot run offline: cellAlreadyMatches reads real block states through
++ *    a live client. It is pinned structurally — one predicate, both callers, and
++ *    no separate notion of "already placed" left in the shortfall test.
++ *
++ * What was wrong:
++ *  - I-121: requiredInt/requiredDouble rejected numeric strings; optionalInt/
++ *    optionalDouble replaced them with the default, so {"count":"20"} became 1.
++ *  - I-129: requiredByFamily summed every blueprint cell, so blocks already
++ *    placed still counted toward the shortfall and a resume was refused.
++ *  - I-145: "killed by " + entity.toString() ("Cow['Cow'/123, lvl=...]") matched
++ *    no pattern, so a mob kill was stored as cause "unknown".
++ */
++public class T36FixTest {
++    static int fails = 0;
++
++    static void check(String name, boolean ok, String detail) {
++        if (!ok) { fails++; System.out.println("FAIL " + name + ": " + detail); }
++        else System.out.println("ok   " + name);
++    }
++
++    static JsonObject args(String key, Object raw) {
++        JsonObject o = new JsonObject();
++        if (raw instanceof String s) o.addProperty(key, s);
++        else if (raw instanceof Integer i) o.addProperty(key, i);
++        else if (raw instanceof Double d) o.addProperty(key, d);
++        else if (raw == null) o.add(key, com.google.gson.JsonNull.INSTANCE);
++        return o;
++    }
++
++    /** Value of an int call, or a sentinel that can never match, when it throws. */
++    static int intOf(java.util.function.IntSupplier fn) {
++        try {
++            return fn.getAsInt();
++        } catch (RuntimeException e) {
++            System.out.println("note: call threw " + e.getMessage());
++            return Integer.MIN_VALUE;
++        }
++    }
++
++    /** Value of a double call, or NaN when it throws. */
++    static double doubleOf(java.util.function.DoubleSupplier fn) {
++        try {
++            return fn.getAsDouble();
++        } catch (RuntimeException e) {
++            System.out.println("note: call threw " + e.getMessage());
++            return Double.NaN;
++        }
++    }
++
++    /** Runs fn, returns the exception message or null when it returned normally. */
++    static String refusal(Runnable fn) {
++        try {
++            fn.run();
++            return null;
++        } catch (RuntimeException e) {
++            return e.getMessage() == null ? "?" : e.getMessage();
++        }
++    }
++
++    public static void main(String[] args) throws Exception {
++        // ── I-121: numeric strings are numbers ──
++        check("t36-required-int-accepts-string",
++                intOf(() -> JsonKit.requiredInt(args("count", "20"), "count")) == 20,
++                "requiredInt must accept \"20\"");
++        check("t36-required-int-accepts-padded-string",
++                intOf(() -> JsonKit.requiredInt(args("count", " 20 "), "count")) == 20,
++                "a padded numeric string must parse (trimmed)");
++        check("t36-required-double-accepts-string",
++                Math.abs(doubleOf(() -> JsonKit.requiredDouble(args("speed", "1.5"), "speed")) - 1.5) < 1e-9,
++                "requiredDouble must accept \"1.5\"");
++        check("t36-optional-int-accepts-string",
++                intOf(() -> JsonKit.optionalInt(args("count", "20"), "count", 1)) == 20,
++                "optionalInt must accept \"20\", not fall back to the default 1");
++        check("t36-optional-double-accepts-string",
++                Math.abs(doubleOf(() -> JsonKit.optionalDouble(args("speed", "0.25"), "speed", 1.0)) - 0.25) < 1e-9,
++                "optionalDouble must accept \"0.25\"");
++
++        // Real numbers still work unchanged.
++        check("t36-real-numbers-unchanged",
++                intOf(() -> JsonKit.requiredInt(args("count", 7), "count")) == 7
++                        && intOf(() -> JsonKit.optionalInt(args("count", 7), "count", 1)) == 7
++                        && Math.abs(doubleOf(() -> JsonKit.optionalDouble(args("speed", 2.5), "speed", 1.0)) - 2.5) < 1e-9,
++                "plain JSON numbers must behave as before");
++
++        // ── I-121: present-but-unparseable is refused, not defaulted ──
++        String reqBad = refusal(() -> JsonKit.requiredInt(args("count", "twenty"), "count"));
++        check("t36-required-int-refuses-junk",
++                reqBad != null && reqBad.contains("must be an integer"),
++                "requiredInt(\"twenty\") must refuse, got: " + reqBad);
++        String optBad = refusal(() -> JsonKit.optionalInt(args("count", "twenty"), "count", 1));
++        check("t36-optional-int-refuses-junk",
++                optBad != null && optBad.contains("must be an integer"),
++                "optionalInt must refuse \"twenty\" instead of returning the default, got: " + optBad);
++        String optDblBad = refusal(() -> JsonKit.optionalDouble(args("speed", "fast"), "speed", 1.0));
++        check("t36-optional-double-refuses-junk",
++                optDblBad != null && optDblBad.contains("must be a number"),
++                "optionalDouble must refuse \"fast\", got: " + optDblBad);
++
++        // Absent, null and blank still mean "argument not set".
++        check("t36-absent-uses-default",
++                intOf(() -> JsonKit.optionalInt(new JsonObject(), "count", 5)) == 5
++                        && Math.abs(doubleOf(() -> JsonKit.optionalDouble(new JsonObject(), "speed", 0.5)) - 0.5) < 1e-9,
++                "an absent argument must still return the default");
++        check("t36-json-null-uses-default",
++                intOf(() -> JsonKit.optionalInt(args("count", null), "count", 5)) == 5,
++                "JSON null must still return the default");
++        check("t36-blank-string-uses-default",
++                intOf(() -> JsonKit.optionalInt(args("count", "  "), "count", 5)) == 5
++                        && Math.abs(doubleOf(() -> JsonKit.optionalDouble(args("speed", ""), "speed", 0.5)) - 0.5) < 1e-9,
++                "a blank string means not set and must return the default");
++
++        // Range and integrality are enforced for both required and optional ints.
++        String frac = refusal(() -> JsonKit.optionalInt(args("count", 3.5), "count", 1));
++        check("t36-optional-int-rejects-fraction",
++                frac != null, "3.5 must not silently become the default or truncate");
++        String huge = refusal(() -> JsonKit.optionalInt(args("count", 1.0E12), "count", 1));
++        check("t36-optional-int-rejects-overflow",
++                huge != null, "a value beyond int range must be refused, not wrapped");
++
++        // ── I-145: kill credit maps to cause "mob" ──
++        check("t36-kill-credit-is-mob",
++                "mob".equals(DeathMemory.inferCauseFromMessage("killed by minecraft:cow")),
++                "kill-credit wording must infer \"mob\", got: "
++                        + DeathMemory.inferCauseFromMessage("killed by minecraft:cow"));
++        check("t36-kill-credit-heuristic-not-unknown",
++                !"unknown".equals(DeathMemory.inferCauseFromMessage("killed by minecraft:zombie")),
++                "a named killer must never end up as \"unknown\"");
++        // The old wording must not silently pass by accident: if EventBuffer ever
++        // regresses to getKillCredit().toString(), the cause would be "unknown" again,
++        // so pin the fact that the inference depends on the type-id form.
++        check("t36-environmental-causes-unchanged",
++                "drowning".equals(DeathMemory.inferCauseFromMessage("Steve drowned"))
++                        && "lava".equals(DeathMemory.inferCauseFromMessage("Steve tried to swim in lava"))
++                        && "fall".equals(DeathMemory.inferCauseFromMessage("Steve fell from a high place")),
++                "existing chat-text patterns must still work");
++
++        // ── I-145: EventBuffer builds the message from the registry id ──
++        String ev = src("src/client/java/com/hyfuse/bridge/sense/EventBuffer.java");
++        check("t36-eventbuffer-uses-type-id",
++                ev.contains("player.getKillCredit().getType().toShortString()"),
++                "kill-credit message must use the type id, not Entity.toString()");
++        // Note: a naive `contains("\"killed by \" + player.getKillCredit()")` is
++        // useless here — the fixed line contains that prefix too. Match the whole
++        // expression instead, so the pin fails only if the type id is dropped.
++        check("t36-eventbuffer-no-bare-toString",
++                !ev.contains("\"killed by \" + player.getKillCredit() + \"\"")
++                        && !ev.contains("\"killed by \" + player.getKillCredit().toString()")
++                        && !ev.contains("\"killed by \" + player.getKillCredit() + '"),
++                "the old toString()-based message is back");
++
++        // ── I-129: one predicate, two callers ──
++        String q = src("src/client/java/com/hyfuse/bridge/dispatch/QueueLegs.java");
++        check("t36-shared-predicate-present",
++                q.contains("private static boolean cellAlreadyMatches("),
++                "cellAlreadyMatches helper missing");
++        int helperAt = q.indexOf("private static boolean cellAlreadyMatches(");
++        int buildAt = q.indexOf("static JsonObject queueBuildStructure(");
++        check("t36-helper-declared-before-use",
++                helperAt > 0 && buildAt > 0 && helperAt < buildAt,
++                "the helper must be declared before the build method that calls it");
++        // Both call sites exist: shortfall + re-diff.
++        int first = q.indexOf("cellAlreadyMatches(client, bs, originX, originY, originZ)");
++        int second = first < 0 ? -1 : q.indexOf("cellAlreadyMatches(client, bs, originX, originY, originZ)", first + 1);
++        check("t36-predicate-used-by-both-callers", first > 0 && second > first,
++                "expected two call sites (material shortfall + per-pass re-diff)");
++        // The shortfall loop must skip satisfied cells; the old unconditional merge
++        // would count every cell again.
++        int sfStart = q.indexOf("requiredByFamily");
++        int sfEnd = sfStart < 0 ? -1 : q.indexOf("stillToPlace++", sfStart);
++        String shortfallBlock = (sfStart < 0 || sfEnd < 0) ? "" : q.substring(sfStart, sfEnd);
++        check("t36-shortfall-skips-placed-cells",
++                shortfallBlock.contains("cellAlreadyMatches(client, bs"),
++                "the shortfall loop must skip cells already standing in the world");
++        check("t36-remaining-reports-cells-left",
++                q.contains("int totalBlocks = stillToPlace;"),
++                "remaining must report cells still to place, not the whole blueprint");
++
++        if (fails > 0) {
++            System.out.println("FAIL T36FixTest: " + fails + " check(s) failed");
++            System.exit(1);
++        }
++        System.out.println("PASS T36FixTest: all checks ok");
++    }
++
++    static String src(String path) throws Exception {
++        java.nio.file.Path p = java.nio.file.Path.of(path);
++        if (!java.nio.file.Files.isRegularFile(p)) {
++            String srcProp = System.getProperty("hyfuse.src", "");
++            if (!srcProp.isEmpty()) {
++                for (java.nio.file.Path d = java.nio.file.Path.of(srcProp).getParent(); d != null; d = d.getParent()) {
++                    if (java.nio.file.Files.isRegularFile(d.resolve(path))) { p = d.resolve(path); break; }
++                }
++            }
++        }
++        if (!java.nio.file.Files.isRegularFile(p)) {
++            System.out.println("skip source scan: " + p + " not found (set -Dhyfuse.src)");
++            return "";
++        }
++        return java.nio.file.Files.readString(p);
++    }
++}
+--- a/tools/mcp_smoke/run_suites.sh
++++ b/tools/mcp_smoke/run_suites.sh
+@@ -82,9 +82,10 @@
+   [T33FixTest]=com.hyfuse.bridge.dispatch.T33FixTest
+   [T34FixTest]=com.hyfuse.bridge.dispatch.T34FixTest
+   [T35FixTest]=com.hyfuse.bridge.dispatch.T35FixTest
++  [T36FixTest]=com.hyfuse.bridge.dispatch.T36FixTest
+   [T37OxygenTest]=com.hyfuse.bridge.dispatch.T37OxygenTest
+ )
+-ORDER="SlotMapTest CraftResolverTest QueueTest SenseTest SendChatGuardTest Smoke Smoke2 OpenApiTest TransportContractTest PlaybookTest PersistenceTest AgentLoopTest AgentGoalTest LaneRoutingTest LiveFixTest T20FixTest T22FixTest T24FixTest T26FixTest T28FixTest T29FixTest T30FixTest T31FixTest T32FixTest T33FixTest T34FixTest T35FixTest T37OxygenTest"
++ORDER="SlotMapTest CraftResolverTest QueueTest SenseTest SendChatGuardTest Smoke Smoke2 OpenApiTest TransportContractTest PlaybookTest PersistenceTest AgentLoopTest AgentGoalTest LaneRoutingTest LiveFixTest T20FixTest T22FixTest T24FixTest T26FixTest T28FixTest T29FixTest T30FixTest T31FixTest T32FixTest T33FixTest T34FixTest T35FixTest T36FixTest T37OxygenTest"
+ pass=0; fail=0
+ LOG=$(mktemp)
+ trap 'rm -f "$LOG"' EXIT

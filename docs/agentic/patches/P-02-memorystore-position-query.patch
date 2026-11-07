@@ -1,0 +1,131 @@
+# P-02 — memory-read position filters that match real coordinates (CHE I-140, T-104)
+#
+# Status: PROPOSED, UNBUILT. Generated 2026-10-24 against upstream
+# HyFuse-main.zip (sha256 1de23adb...f40e). Apply from the repo root with
+# patch -p1, then ./gradlew build && bash tools/mcp_smoke/run_suites.sh.
+#
+# MemoryStore.query compared boxed Integers with != (reference equality):
+# memory-read {x,y,z} only matched coordinates in -128..127. intOf parsed
+# through float (precision loss past 2^24). Both fixed.
+# Suggested new offline check (PersistenceTest): upsert {id:"p",
+# position:{x:728959,y:64,z:-1284118}} then query(null,null,728959,64,-1284118)
+# returns exactly that record.
+#
+# Also carries T-104/I-141 (added 2026-10-25): the tree had a hand-edited
+# protected-LRU eviction with no patch behind it, so the proposal series no
+# longer reproduced the tree. MemoryStore now uses an access-order
+# LinkedHashMap and evictionVictim() skips the durable kinds (policy,
+# process, container) unless every record is protected. Previously eviction
+# was insertion order, so a burst of note/poi saves could push out the policy
+# rows holding the agent's standing decisions.
+--- a/src/client/java/com/hyfuse/bridge/sense/MemoryStore.java
++++ b/src/client/java/com/hyfuse/bridge/sense/MemoryStore.java
+@@ -15,6 +15,8 @@
+ import java.util.ArrayList;
+ import java.util.LinkedHashMap;
+ import java.util.List;
++import java.util.Map;
++import java.util.Set;
+ 
+ /**
+  * MemoryStore — persistent memory across client restarts.
+@@ -31,8 +33,12 @@
+  * {@code hyfuse_memory.json.corrupt-<millis>} at load and the store starts
+  * empty — never crash the client over memory.
+  *
+- * Bounds: 512 records max, notes capped at 4096 chars,
+- * game-state data only.
++ * Bounds: 512 records max, notes capped at 4096 chars, game-state data only.
++ * Eviction is least-recently-used (T-104/I-141) and protects durable kinds:
++ * when the cap is hit, a {@code policy}, {@code process} or {@code container}
++ * row is only removed if nothing else can be evicted. Before T-104 eviction
++ * was plain insertion order, so a burst of {@code note}/{@code poi} saves
++ * could push out the policy rows that hold the agent's standing decisions.
+  */
+ public final class MemoryStore {
+ 
+@@ -40,12 +46,17 @@
+     static final int MAX_RECORDS = 512;
+     static final int MAX_NOTE_LENGTH = 4096;
+ 
++    // T-104: kinds that carry durable agent state and must outlive churn.
++    private static final Set<String> PROTECTED_KINDS =
++            Set.of("policy", "process", "container");
++
++    /** Eviction order: true -> insertion/access order (LRU) is used. */
++    private final LinkedHashMap<String, JsonObject> records = new LinkedHashMap<>(16, 0.75f, true);
++
+     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+ 
+     private final Path file;
+     private final Path tmpFile;
+-    private final LinkedHashMap<String, JsonObject> records = new LinkedHashMap<>();
+-
+     private volatile boolean loaded = false;
+ 
+     // I-008: durable-write failure state, surfaced to tools/status instead of
+@@ -101,8 +112,9 @@
+         stored.addProperty("lastSeen", System.currentTimeMillis() / 1000L);
+         records.put(id, stored);
+         while (records.size() > MAX_RECORDS) {
+-            String oldest = records.keySet().iterator().next();
+-            records.remove(oldest);
++            String victim = evictionVictim();
++            if (victim == null) break;
++            records.remove(victim);
+         }
+         persist();
+         return stored.deepCopy();
+@@ -118,15 +130,34 @@
+             if (x != null || y != null || z != null) {
+                 JsonObject pos = objectOf(rec, "position");
+                 if (pos == null) continue;
+-                if (x != null && x != intOf(pos, "x")) continue;
+-                if (y != null && y != intOf(pos, "y")) continue;
+-                if (z != null && z != intOf(pos, "z")) continue;
++                // I-140 (CHE): boxed Integer `!=` compared references, so
++                // only cached values (-128..127) ever matched. Compare values.
++                if (x != null && !x.equals(intOf(pos, "x"))) continue;
++                if (y != null && !y.equals(intOf(pos, "y"))) continue;
++                if (z != null && !z.equals(intOf(pos, "z"))) continue;
+             }
+             out.add(rec.deepCopy());
+         }
+         return out;
+     }
+ 
++    /**
++     * T-104: pick the least-recently-used unprotected record. The access-order
++     * map keeps the LRU first, so one pass finds it; protected kinds are only
++     * considered when every record is protected (never drop silently to zero
++     * below the cap). Returns null when the map is empty.
++     */
++    private String evictionVictim() {
++        for (Map.Entry<String, JsonObject> entry : records.entrySet()) {
++            String kind = stringOf(entry.getValue(), "kind");
++            if (kind == null || !PROTECTED_KINDS.contains(kind)) return entry.getKey();
++        }
++        for (Map.Entry<String, JsonObject> entry : records.entrySet()) {
++            return entry.getKey();
++        }
++        return null;
++    }
++
+     /** Delete by id. Returns true when a record was removed. */
+     public synchronized boolean forget(String id) {
+         loadIfNeeded();
+@@ -200,8 +231,12 @@
+     private static Integer intOf(JsonObject obj, String key) {
+         JsonElement el = obj.get(key);
+         if (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber()) {
+-            float f = el.getAsFloat();
+-            if (f == Math.rint(f)) return (int) f;
++            // I-140: double, not float — float loses integer precision past
++            // 2^24 (16.7M), inside the Minecraft world border (30M).
++            double d = el.getAsDouble();
++            if (d == Math.rint(d) && d >= Integer.MIN_VALUE && d <= Integer.MAX_VALUE) {
++                return (int) d;
++            }
+         }
+         return null;
+     }

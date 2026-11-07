@@ -1,0 +1,94 @@
+# P-03 — cancel requests scoped to the running operation (CHE I-122, I-133, T-105)
+#
+# Status: PROPOSED, UNBUILT. Generated 2026-10-24 against upstream
+# HyFuse-main.zip (sha256 1de23adb...f40e). Apply with patch -p1 from the
+# repo root, then build + 21 suites. These bodies are now pinned by the
+# workspace-only suite T31FixTest (offline source pins; not part of the series).
+#
+# 1. cancelCurrent() latches CANCEL_REQUESTED only while QUEUE_ACTIVE is set
+#    (Baritone #stop is still sent either way).
+# 2. runPolicyAction clears the flag at start, registers its worker thread,
+#    and clears QUEUE_ACTIVE before completing its future (I-133).
+# 3. runStandingCycle clears the flag at cycle start.
+# Live check: with nothing running, call cancel-current-action; then
+# standing-start a mine-and-deposit; the first cycle must not report
+# reason "cancelled".
+--- a/src/client/java/com/hyfuse/bridge/dispatch/ToolDispatcher.java
++++ b/src/client/java/com/hyfuse/bridge/dispatch/ToolDispatcher.java
+@@ -550,6 +550,13 @@
+             return future;
+         }
+         QUEUE_EXECUTOR.execute(() -> {
++            // I-122: a policy action owns the rail like any worker task —
++            // clear stale cancel requests and register the thread so
++            // cancel-current-action can interrupt it.
++            CANCEL_REQUESTED.set(false);
++            currentWorkerThread = Thread.currentThread();
++            JsonObject result = null;
++            Throwable failure = null;
+             try {
+                 QueueTelemetry.begin("policy:" + action.tool());
+                 callOnClient(client, () -> {
+@@ -560,7 +567,6 @@
+                     return null;
+                 });
+                 JsonObject args = action.args() != null ? action.args() : new JsonObject();
+-                JsonObject result;
+                 if (QUEUE_SUPPORTED_TOOLS.contains(action.tool())) {
+                     result = dispatchQueueTask(client, action.tool(), args);
+                 } else {
+@@ -572,13 +578,20 @@
+                         result.addProperty("reason", "unknown_tool");
+                     }
+                 }
+-                future.complete(result);
+             } catch (Throwable error) {
+-                future.completeExceptionally(error);
++                failure = error;
+             } finally {
++                // I-133: tear down BEFORE completing (the N11 order used by
++                // dispatch()) so a follow-up call never sees a stale rail.
++                currentWorkerThread = null;
+                 QueueTelemetry.end();
+                 QUEUE_ACTIVE.set(false);
+             }
++            if (failure != null) {
++                future.completeExceptionally(failure);
++            } else {
++                future.complete(result);
++            }
+         });
+         return future;
+     }
+@@ -616,9 +629,15 @@
+     private static volatile Thread currentWorkerThread;
+     /** Request cancellation of the active worker-lane composite (I-004). */
+     public static void cancelCurrent() {
+-        CANCEL_REQUESTED.set(true);
+-        Thread worker = currentWorkerThread;
+-        if (worker != null) worker.interrupt();
++        // I-122 (CHE): latch only while an operation holds the rail. A
++        // cancel issued while idle used to stay latched until the next
++        // WORKER_LANE dispatch cleared it — and standing cycles / policy
++        // actions (which never cleared it) aborted as CANCELLED instead.
++        if (QUEUE_ACTIVE.get()) {
++            CANCEL_REQUESTED.set(true);
++            Thread worker = currentWorkerThread;
++            if (worker != null) worker.interrupt();
++        }
+         try {
+             callOnClient(Minecraft.getInstance(), () -> {
+                 Minecraft c = Minecraft.getInstance();
+@@ -1167,6 +1186,12 @@
+                 r.addProperty("message", "standing cycle deferred: queue busy");
+                 return r;
+             }
++            // I-122: a fresh cycle starts with no stale cancel request. The
++            // supervisor thread is deliberately NOT registered for
++            // interrupts (it is a long-lived single task; an interrupt flag
++            // would survive into its idle sleeps). Cancels during the cycle
++            // still land via checkCancelled() at leg boundaries.
++            CANCEL_REQUESTED.set(false);
+             try {
+                 return runQueueTaskList(client, tasks, false);
+             } finally {

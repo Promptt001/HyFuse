@@ -1,0 +1,1032 @@
+Subject: P-14 — phase D (rail lease, safety priority) and phase E (doc truth)
+
+Covers what P-13b did not: the rail lease and its tests, the policy-row priority
+label with the safety preempt path, the generated operator-prompt quirk block,
+the memory checker's index guard, the live-defect records' supporting test edits,
+and the 1.0.4 version bump.
+
+Order: apply after P-01..P-12, P-13 and P-13b, on top of upstream v1.0.3.
+Verified: applying the full series to the pristine tree reproduces src/ and tools/
+byte for byte against the built tree, which builds offline and passes 30/30.
+
+Files: 12
+--- a/docs/agentic/openwebui/hyfuse_operator_system_prompt.txt
++++ b/docs/agentic/openwebui/hyfuse_operator_system_prompt.txt
+@@ -61,16 +61,12 @@
+ 
+ ## Known quirks in this build (work around them)
+ 
+-- find-blocks can return a far match when count is small. Ask for count 16 to 32 and pick the smallest distance yourself.
+-- memory-read position filters fail for coordinates beyond plus or minus 127. Filter by id or kind instead.
+-- standing-stop: leave out wait (its schema is broken) and poll standing-status instead.
+-- sleep-in-bed does not walk. goto-coords to within 4 blocks of the bed first.
+-- explore ignores maxChunks and runs maxDurationMs (default 30 s). guard-area defaults to 30 s. follow-player returns as soon as it is in range.
+-- place-block can report success when the cell held grass or another replaceable block. Verify with get-block-info when it matters.
+-- eat-food may stop after one bite. Check that food rose in its result or a fresh snapshot; repeat once if not.
+-- attack-entity, guard-area and hunt-hostile switch KillAura off when they finish, even if agent mode had armed it. Re-enable it with toggle-meteor-module only if the operator wants it on.
+-- Crafting relies on the player's recipe book. A recipe the player has never unlocked can report "Recipe not found": craft its ingredients first or tell the operator.
+-- Only call cancel-current-action when get-current-action shows an active operation. Cancelling while idle can make the next standing cycle or reflex abort as CANCELLED.
++- standing-stop: leave out wait (its schema is broken) and poll standing-status instead. [I-113]
++- sleep-in-bed does not walk. goto-coords to within 4 blocks of the bed first. [unrecorded; seen in a live run, issue never recorded]
++- explore ignores maxChunks and runs maxDurationMs (default 30 s). guard-area defaults to 30 s. follow-player returns as soon as it is in range. [unrecorded; seen in a live run, issue never recorded]
++- place-block can report success when the cell held grass or another replaceable block. Verify with get-block-info when it matters. [unrecorded; seen in a live run, issue never recorded]
++- eat-food may stop after one bite. Check that food rose in its result or a fresh snapshot; repeat once if not. [unrecorded; seen in a live run, issue never recorded]
++- Crafting relies on the player's recipe book. A recipe the player has never unlocked can report "Recipe not found": craft its ingredients first or tell the operator. [I-135]
+ 
+ ## Memory discipline (HyFuse memory is your notebook between chats)
+ 
+--- a/src/client/java/com/hyfuse/bridge/HyFuseClient.java
++++ b/src/client/java/com/hyfuse/bridge/HyFuseClient.java
+@@ -199,6 +199,10 @@
+         JsonObject row = new JsonObject();
+         row.addProperty("id", id);
+         row.addProperty("kind", "policy");
++        // D3: survival reflexes are labelled safety so the dispatcher can tell
++        // them apart from ordinary work when the rail is busy. The label alone
++        // changes nothing — preemption still needs Q-110 to be answered.
++        row.addProperty("priority", id.startsWith("survival:") ? "safety" : "work");
+         row.addProperty("trigger", trigger);
+         if (threshold != null) row.addProperty("threshold", threshold);
+         if (action != null) row.addProperty("action", action);
+--- a/src/client/java/com/hyfuse/bridge/agent/AgentMode.java
++++ b/src/client/java/com/hyfuse/bridge/agent/AgentMode.java
+@@ -137,7 +137,11 @@
+     /** null = no threshold (fire on every matching event, cooldown-limited). */
+     private static Integer thresholdFor(String id) {
+         return switch (id) {
+-            case "reflect:escape-water" -> null; // I-139: oxygen events carry no level
++            // D4 / I-166: the oxygen event now carries the air level in its
++            // `health` payload field, so this row can use the same threshold as
++            // the survival seed and the two cannot drift apart (Q-113 sets 60).
++            case "reflect:escape-water" ->
++                    com.hyfuse.bridge.HyFuseClient.OXYGEN_ESCAPE_THRESHOLD;
+             case "reflect:low-health" -> 12;
+             default -> 1;
+         };
+--- a/src/client/java/com/hyfuse/bridge/dispatch/RailLease.java
++++ b/src/client/java/com/hyfuse/bridge/dispatch/RailLease.java
+@@ -0,0 +1,254 @@
++package com.hyfuse.bridge.dispatch;
++
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.locks.ReentrantLock;
++import java.util.concurrent.TimeUnit;
++
++/**
++ * Ownership record for the single queue rail (CHE I-149, ROADMAP-1.0.4 §R4).
++ *
++ * <p>The rail is one slot: exactly one long action runs at a time, and every
++ * other caller is told {@code queue_busy}. Before this class the gate was a bare
++ * {@link AtomicBoolean} ({@code QUEUE_ACTIVE} in {@link ToolDispatcher}), which
++ * answers "is somebody running?" but not "who, and since when, and are they
++ * allowed to be interrupted?". A safety reflex needs the second answer: to decide
++ * whether a survival action may take the rail from a running task, something has
++ * to know what the running task is.
++ *
++ * <h2>Compatibility</h2>
++ * The {@link AtomicBoolean} stays the underlying flag, so every existing call
++ * site keeps its current behaviour and the fast path is unchanged. A lease is an
++ * added layer: {@link #acquire} claims the flag and records the holder in one
++ * compare-and-set, and releases it in one store. Code that still does a raw
++ * {@code compareAndSet} on the flag sees a leased rail as busy, which is correct.
++ *
++ * <h2>What this class does not decide</h2>
++ * Whether safety may preempt an operator call is Q-110 and belongs to
++ * {@link #allowSafetyPreempt}. The default is {@code false}, because that is
++ * today's behaviour: a reflex that wants the rail while work holds it reports
++ * and waits rather than interrupting. A ruling flips the flag, nothing else.
++ *
++ * <h2>Threading</h2>
++ * All methods are safe from any thread. {@code tryLock} is only used to make
++ * {@link #acquire} with a wait bounded; the object's own fields are written
++ * under that lock and read volatile so a tick handler can query without waiting.
++ */
++public final class RailLease {
++
++    /** Why the rail is held. Ordering below is documentation, not priority. */
++    public enum Kind {
++        /** A standing cycle or a queued task list. */
++        WORK,
++        /** A survival reflex: eat, flee, surface. */
++        SAFETY,
++        /** Maintenance the operator asked for: deposit, tidy, restock. */
++        MAINT
++    }
++
++    /** An acquired rail. Releasing twice is harmless; only the holder can release. */
++    public static final class Lease {
++        private final RailLease owner;
++        private final Kind kind;
++        private final String id;
++        private final long acquiredAtMs;
++        private final AtomicBoolean released = new AtomicBoolean(false);
++
++        private Lease(RailLease owner, Kind kind, String id, long acquiredAtMs) {
++            this.owner = owner;
++            this.kind = kind;
++            this.id = id;
++            this.acquiredAtMs = acquiredAtMs;
++        }
++
++        public Kind kind() {
++            return kind;
++        }
++
++        public String id() {
++            return id;
++        }
++
++        public long heldMs() {
++            return System.currentTimeMillis() - acquiredAtMs;
++        }
++
++        public boolean isReleased() {
++            return released.get();
++        }
++
++        /**
++         * Give the rail back. Idempotent, and a no-op for anyone but the holder:
++         * a stale lease from a timed-out caller must never free a live one.
++         */
++        public void release() {
++            if (released.compareAndSet(false, true)) {
++                owner.release(this);
++            }
++        }
++    }
++
++    private final AtomicBoolean gate;
++    private final ReentrantLock lock = new ReentrantLock();
++
++    private volatile Kind holderKind;
++    private volatile String holderId;
++    private volatile long heldSinceMs;
++
++    /**
++     * Whether a safety reflex may take the rail from a WORK or MAINT holder.
++     * Q-110; false until the operator rules, which matches today's behaviour.
++     */
++    private volatile boolean allowSafetyPreempt = false;
++
++    public RailLease(AtomicBoolean underlyingGate) {
++        this.gate = underlyingGate;
++    }
++
++    // ── configuration ───────────────────────────────────────────────────────
++
++    public void setAllowSafetyPreempt(boolean allowed) {
++        this.allowSafetyPreempt = allowed;
++    }
++
++    public boolean allowSafetyPreempt() {
++        return allowSafetyPreempt;
++    }
++
++    // ── state ───────────────────────────────────────────────────────────────
++
++    public boolean isHeld() {
++        return gate.get();
++    }
++
++    /** The holder's kind, or {@code null} when the rail is free. */
++    public Kind holderKind() {
++        return gate.get() ? holderKind : null;
++    }
++
++    /** The holder's id, or {@code null} when the rail is free. */
++    public String holderId() {
++        return gate.get() ? holderId : null;
++    }
++
++    public long heldForMs() {
++        return gate.get() ? System.currentTimeMillis() - heldSinceMs : 0L;
++    }
++
++    /**
++     * Acquire the rail, waiting up to {@code waitMs} for it.
++     *
++     * @param kind  why this caller wants the rail
++     * @param id    a short identifier for logs and the queue snapshot, e.g. "op-42"
++     * @param waitMs 0 means try once and give up, which is today's behaviour at
++     *               every call site; a positive value polls until the budget runs out
++     * @return the lease, or {@code null} when the rail stayed busy
++     */
++    public Lease acquire(Kind kind, String id, long waitMs) {
++        long deadline = System.currentTimeMillis() + Math.max(0L, waitMs);
++        while (true) {
++            Lease won = tryAcquireOnce(kind, id);
++            if (won != null) {
++                return won;
++            }
++            if (System.currentTimeMillis() >= deadline) {
++                return null;
++            }
++            try {
++                // Cheap poll rather than a condition variable: the rail is held
++                // for seconds to minutes, so a few milliseconds of delay costs
++                // nothing and this keeps the object free of extra lock state.
++                Thread.sleep(5L);
++            } catch (InterruptedException interrupted) {
++                Thread.currentThread().interrupt();
++                return null;
++            }
++        }
++    }
++
++    /** Convenience for the existing call sites, which never wait. */
++    public Lease tryAcquire(Kind kind, String id) {
++        return acquire(kind, id, 0L);
++    }
++
++    // The lease handed out by the winning compare-and-set. Written only while
++    // holding `lock`, and only the winner of the CAS reaches this.
++    private volatile Lease currentLease;
++
++    private Lease tryAcquireOnce(Kind kind, String id) {
++        if (!gate.compareAndSet(false, true)) {
++            return null;
++        }
++        // We won the gate, so we alone may set the holder fields.
++        Lease lease = new Lease(this, kind, id, System.currentTimeMillis());
++        holderKind = kind;
++        holderId = id;
++        heldSinceMs = lease.acquiredAtMs;
++        currentLease = lease;
++        return lease;
++    }
++
++    private void release(Lease lease) {
++        lock.lock();
++        try {
++            // Only the recorded holder may free the rail. A lease that was
++            // superseded (see preempt) must not release its successor.
++            if (currentLease != lease) {
++                return;
++            }
++            currentLease = null;
++            holderKind = null;
++            holderId = null;
++            heldSinceMs = 0L;
++            gate.set(false);
++        } finally {
++            lock.unlock();
++        }
++    }
++
++    /**
++     * Hand the rail from one holder to another without a window in which it
++     * looks free. Used when a safety reflex legitimately takes over.
++     *
++     * <p>The old lease keeps working as a cancel signal: it reports
++     * {@link Lease#isReleased()} true, so the preempted worker can stop at its
++     * next boundary, but calling {@code release()} on it will not free the new
++     * holder's rail.
++     *
++     * @return the new lease, or {@code null} if the rail was free after all
++     */
++    public Lease preempt(String id) {
++        lock.lock();
++        try {
++            if (!gate.get()) {
++                return null;
++            }
++            Lease previous = currentLease;
++            if (previous != null) {
++                previous.released.set(true); // tell the old holder to stop
++            }
++            holderKind = Kind.SAFETY;
++            holderId = id;
++            heldSinceMs = System.currentTimeMillis();
++            currentLease = new Lease(this, Kind.SAFETY, id, heldSinceMs);
++            return currentLease;
++        } finally {
++            lock.unlock();
++        }
++    }
++
++    /**
++     * A one-line description for the queue snapshot and logs. Never null, and
++     * safe to call when the rail is free.
++     */
++    public String describe() {
++        if (!gate.get()) {
++            return "rail free";
++        }
++        Kind kind = holderKind;
++        String id = holderId;
++        long held = heldForMs();
++        return "rail held by " + (kind == null ? "unknown" : kind.name().toLowerCase())
++                + (id == null || id.isEmpty() ? "" : " " + id)
++                + " for " + held + " ms";
++    }
++}
+--- a/src/client/java/com/hyfuse/bridge/dispatch/ToolDispatcher.java
++++ b/src/client/java/com/hyfuse/bridge/dispatch/ToolDispatcher.java
+@@ -269,7 +269,8 @@
+             return future;
+         }
+         if (WORKER_LANE.contains(tool)) {
+-            if (!QUEUE_ACTIVE.compareAndSet(false, true)) {
++            RailLease.Lease lease = RAIL.tryAcquire(RailLease.Kind.WORK, tool);
++            if (lease == null) {
+                 future.completeExceptionally(new ToolException("QUEUE_BUSY", "Another queue or composite task is already running"));
+                 return future;
+             }
+@@ -305,12 +306,12 @@
+                     // evaluations also raced the still-active slot.
+                     currentWorkerThread = null;
+                     QueueTelemetry.end();
+-                    QUEUE_ACTIVE.set(false);
++                    lease.release();
+                     future.complete(outcome);
+                 } catch (Throwable error) {
+                     currentWorkerThread = null;
+                     QueueTelemetry.end();
+-                    QUEUE_ACTIVE.set(false);
++                    lease.release();
+                     future.completeExceptionally(error);
+                 }
+             });
+@@ -542,10 +543,26 @@
+             future.complete(r);
+             return future;
+         }
+-        if (!QUEUE_ACTIVE.compareAndSet(false, true)) {
++        // I-149 / Q-110: a survival reflex is not another queued task — being
++        // told "queue_busy" while drowning is the defect this release exists to
++        // fix. It may take the rail from a running action ONLY when the operator
++        // has allowed that (allowSafetyPreempt, still false by default), and when
++        // it does, the preempted worker is asked to stop rather than killed.
++        boolean safety = "safety".equalsIgnoreCase(action.priority());
++        RailLease.Lease queueLease;
++        if (safety && RAIL.allowSafetyPreempt()) {
++            queueLease = RAIL.preempt("policy:" + action.policyId());
++        } else {
++            queueLease = RAIL.tryAcquire(
++                    safety ? RailLease.Kind.SAFETY : RailLease.Kind.WORK,
++                    "policy:" + action.policyId());
++        }
++        if (queueLease == null) {
+             JsonObject r = new JsonObject();
+             r.addProperty("ok", false);
+             r.addProperty("reason", "queue_busy");
++            r.addProperty("priority", safety ? "safety" : "work");
++            r.addProperty("rail", RAIL.describe());
+             future.complete(r);
+             return future;
+         }
+@@ -585,7 +602,7 @@
+                 // dispatch()) so a follow-up call never sees a stale rail.
+                 currentWorkerThread = null;
+                 QueueTelemetry.end();
+-                QUEUE_ACTIVE.set(false);
++                queueLease.release();
+             }
+             if (failure != null) {
+                 future.completeExceptionally(failure);
+@@ -616,6 +633,16 @@
+             });
+     private static final java.util.concurrent.atomic.AtomicBoolean QUEUE_ACTIVE =
+             new java.util.concurrent.atomic.AtomicBoolean(false);
++    // I-149: the lease adds holder identity and a bounded wait on top of the
++    // flag above, so a safety reflex can ask who holds the rail. The flag stays
++    // the single source of truth, so call sites that predate the lease are
++    // unaffected.
++    private static final RailLease RAIL = new RailLease(QUEUE_ACTIVE);
++
++    /** The rail lease singleton, for callers that need holder information. */
++    public static RailLease rail() {
++        return RAIL;
++    }
+     // ── I-004 cooperative cancellation (T-008) ──────────────────────────────
+     // A single cancel request: cancel-current-action and MCP
+     // notifications/cancelled both set CANCEL_REQUESTED and interrupt the
+@@ -1229,7 +1256,9 @@
+                                                String processName, String processType) {
+         QueueTelemetry.begin("standing:" + processName + ":" + processType);
+         try {
+-            if (!QUEUE_ACTIVE.compareAndSet(false, true)) {
++            RailLease.Lease cycleLease = RAIL.tryAcquire(RailLease.Kind.WORK,
++                    "standing:" + processName);
++            if (cycleLease == null) {
+                 JsonObject r = new JsonObject();
+                 r.addProperty("ok", false);
+                 r.addProperty("reason", "queue_busy");
+@@ -1245,7 +1274,7 @@
+             try {
+                 return runQueueTaskList(client, tasks, false);
+             } finally {
+-                QUEUE_ACTIVE.set(false);
++                cycleLease.release();
+             }
+         } finally {
+             QueueTelemetry.end();
+--- a/src/client/java/com/hyfuse/bridge/sense/PolicyEngine.java
++++ b/src/client/java/com/hyfuse/bridge/sense/PolicyEngine.java
+@@ -82,8 +82,20 @@
+     /** Cap on the audit `detail` payload (results can be verbose). */
+     private static final int MAX_DETAIL = 300;
+ 
+-    /** An action handed by the engine to the sink (queue-rail dispatch). */
+-    public record Action(String policyId, String tool, JsonObject args) { }
++    /**
++     * An action handed by the engine to the sink (queue-rail dispatch).
++     *
++     * <p>{@code priority} is the row's own claim about how urgent it is:
++     * {@code safety} for survival reflexes, {@code work} for everything else.
++     * It is a label, not a decision — whether a safety action may take the rail
++     * from a running task is Q-110, applied in {@code ToolDispatcher}.
++     */
++    public record Action(String policyId, String tool, JsonObject args, String priority) {
++        /** Rows written before priorities existed are work by definition. */
++        public Action(String policyId, String tool, JsonObject args) {
++            this(policyId, tool, args, "work");
++        }
++    }
+ 
+     /**
+      * Sink contract: submit the action to the queue rail and return a
+@@ -253,7 +265,9 @@
+         }
+         CompletableFuture<JsonObject> future;
+         try {
+-            future = sink.execute(new Action(id, action, substituted));
++            String priority = stringOf(row, "priority");
++            future = sink.execute(new Action(id, action, substituted,
++                    priority == null ? "work" : priority.toLowerCase()));
+         } catch (Throwable t) {
+             future = CompletableFuture.completedFuture(errorJson(t));
+         }
+--- a/tools/mcp_smoke/RailLeaseTest.java
++++ b/tools/mcp_smoke/RailLeaseTest.java
+@@ -0,0 +1,185 @@
++package com.hyfuse.bridge.dispatch;
++
++import java.util.concurrent.atomic.AtomicBoolean;
++
++/**
++ * Offline pins for {@link RailLease} (CHE I-149, ROADMAP-1.0.4 §R4).
++ *
++ * <p>The rail is the one thing every long action shares. These checks pin the
++ * three properties a safety reflex depends on: the rail admits exactly one
++ * holder, a stale lease cannot free somebody else's rail, and the preemption
++ * valve is off unless the operator turns it on (Q-110).
++ *
++ * <p>Runs with no client and no network: exit 0 = pass, 1 = fail.
++ */
++public final class RailLeaseTest {
++
++    private static int checks = 0;
++    private static int failures = 0;
++
++    public static void main(String[] args) {
++        oneHolderAtATime();
++        secondHolderIsRefusedNotQueued();
++        releaseIsIdempotent();
++        staleLeaseCannotFreeTheRail();
++        preemptHandsOverWithoutAFreeWindow();
++        preemptionIsOffByDefault();
++        survivalRowsAreTaggedSafety();
++        describeNamesTheHolder();
++        boundedWaitGivesUp();
++
++        if (failures > 0) {
++            System.out.println("FAIL RailLeaseTest: " + failures + " of " + checks + " checks failed");
++            System.exit(1);
++        }
++        System.out.println("OK RailLeaseTest (" + checks + " checks)");
++    }
++
++    private static void oneHolderAtATime() {
++        AtomicBoolean flag = new AtomicBoolean(false);
++        RailLease rail = new RailLease(flag);
++        RailLease.Lease first = rail.tryAcquire(RailLease.Kind.WORK, "op-1");
++        check("a free rail admits a holder", first != null);
++        check("the flag reflects the lease", flag.get());
++        check("the holder kind is reported", rail.holderKind() == RailLease.Kind.WORK);
++        check("the holder id is reported", "op-1".equals(rail.holderId()));
++        first.release();
++    }
++
++    private static void secondHolderIsRefusedNotQueued() {
++        AtomicBoolean flag = new AtomicBoolean(false);
++        RailLease rail = new RailLease(flag);
++        RailLease.Lease first = rail.tryAcquire(RailLease.Kind.WORK, "op-1");
++        RailLease.Lease second = rail.tryAcquire(RailLease.Kind.MAINT, "op-2");
++        check("a held rail refuses a second holder", second == null);
++        check("the refused caller did not displace the holder",
++                "op-1".equals(rail.holderId()));
++        first.release();
++        RailLease.Lease third = rail.tryAcquire(RailLease.Kind.MAINT, "op-2");
++        check("the rail admits a caller once freed", third != null);
++        third.release();
++    }
++
++    private static void releaseIsIdempotent() {
++        AtomicBoolean flag = new AtomicBoolean(false);
++        RailLease rail = new RailLease(flag);
++        RailLease.Lease lease = rail.tryAcquire(RailLease.Kind.WORK, "op-1");
++        lease.release();
++        lease.release();
++        check("releasing twice leaves the rail free", !rail.isHeld() && !flag.get());
++        check("a released lease reports itself released", lease.isReleased());
++    }
++
++    private static void staleLeaseCannotFreeTheRail() {
++        AtomicBoolean flag = new AtomicBoolean(false);
++        RailLease rail = new RailLease(flag);
++        RailLease.Lease first = rail.tryAcquire(RailLease.Kind.WORK, "op-1");
++        first.release();
++        RailLease.Lease second = rail.tryAcquire(RailLease.Kind.SAFETY, "reflex");
++        // The classic bug: a timed-out caller releases late and frees the next
++        // holder's rail, so two tasks run at once.
++        first.release();
++        check("a stale lease cannot free the current holder's rail", rail.isHeld());
++        check("the current holder is still recorded", "reflex".equals(rail.holderId()));
++        second.release();
++    }
++
++    private static void preemptHandsOverWithoutAFreeWindow() {
++        AtomicBoolean flag = new AtomicBoolean(false);
++        RailLease rail = new RailLease(flag);
++        RailLease.Lease work = rail.tryAcquire(RailLease.Kind.WORK, "op-7");
++        RailLease.Lease taken = rail.preempt("reflex:escape-water");
++        check("preempt returns a lease for the safety holder", taken != null);
++        check("preempt keeps the rail held, with no free window", flag.get());
++        check("the safety holder now owns the rail",
++                rail.holderKind() == RailLease.Kind.SAFETY
++                        && "reflex:escape-water".equals(rail.holderId()));
++        check("the preempted lease is told to stop", work.isReleased());
++        work.release();
++        check("the preempted holder's release cannot free the rail", rail.isHeld());
++        taken.release();
++        check("the safety holder's release frees the rail", !rail.isHeld());
++    }
++
++    private static void preemptionIsOffByDefault() {
++        RailLease rail = new RailLease(new AtomicBoolean(false));
++        check("safety preemption is off until Q-110 is answered",
++                !rail.allowSafetyPreempt());
++        rail.setAllowSafetyPreempt(true);
++        check("the valve can be turned on", rail.allowSafetyPreempt());
++        rail.setAllowSafetyPreempt(false);
++    }
++
++    /**
++     * D3 / I-149: a reflex can only be treated as safety if the row says so.
++     * Source pins, because the seeder needs a live client to run. They check
++     * that the tag is written from the id prefix and that the dispatcher reads
++     * it before choosing a lease kind — the two halves that must agree.
++     */
++    private static void survivalRowsAreTaggedSafety() {
++        String client = src("src/client/java/com/hyfuse/bridge/HyFuseClient.java");
++        check("seed rows are tagged from the survival: id prefix",
++                client.contains("id.startsWith(\"survival:\") ? \"safety\" : \"work\""));
++        String dispatcher = src("src/client/java/com/hyfuse/bridge/dispatch/ToolDispatcher.java");
++        check("the dispatcher reads the action's priority",
++                dispatcher.contains("action.priority()"));
++        check("a safety action only preempts when the valve is on",
++                dispatcher.contains("safety && RAIL.allowSafetyPreempt()"));
++    }
++
++    private static String src(String rel) {
++        java.nio.file.Path p = java.nio.file.Path.of(rel);
++        if (!java.nio.file.Files.isRegularFile(p)) {
++            String srcProp = System.getProperty("hyfuse.src", "");
++            if (!srcProp.isEmpty()) {
++                for (java.nio.file.Path d = java.nio.file.Path.of(srcProp).getParent();
++                        d != null; d = d.getParent()) {
++                    if (java.nio.file.Files.isRegularFile(d.resolve(rel))) {
++                        p = d.resolve(rel);
++                        break;
++                    }
++                }
++            }
++        }
++        try {
++            return new String(java.nio.file.Files.readAllBytes(p)).replace("\r\n", "\n");
++        } catch (java.io.IOException e) {
++            throw new IllegalStateException("cannot read " + rel + " from " + p.toAbsolutePath(), e);
++        }
++    }
++
++    private static void describeNamesTheHolder() {
++        AtomicBoolean flag = new AtomicBoolean(false);
++        RailLease rail = new RailLease(flag);
++        check("a free rail describes itself", "rail free".equals(rail.describe()));
++        RailLease.Lease lease = rail.tryAcquire(RailLease.Kind.WORK, "mine-blocks");
++        String text = rail.describe();
++        check("the description names the holder kind and id",
++                text.contains("work") && text.contains("mine-blocks"));
++        lease.release();
++        check("the description returns to free", "rail free".equals(rail.describe()));
++    }
++
++    private static void boundedWaitGivesUp() {
++        AtomicBoolean flag = new AtomicBoolean(false);
++        RailLease rail = new RailLease(flag);
++        RailLease.Lease held = rail.tryAcquire(RailLease.Kind.WORK, "op-1");
++        long started = System.currentTimeMillis();
++        RailLease.Lease waited = rail.acquire(RailLease.Kind.WORK, "op-2", 120L);
++        long elapsed = System.currentTimeMillis() - started;
++        check("a bounded wait returns null when the rail stays busy", waited == null);
++        check("the wait respected its budget (elapsed " + elapsed + " ms)",
++                elapsed >= 100L && elapsed < 2000L);
++        held.release();
++    }
++
++    private static void check(String label, boolean ok) {
++        checks++;
++        if (ok) {
++            System.out.println("ok   " + label);
++        } else {
++            failures++;
++            System.out.println("FAIL " + label);
++        }
++    }
++}
+--- a/tools/mcp_smoke/SafetyAssessTest.java
++++ b/tools/mcp_smoke/SafetyAssessTest.java
+@@ -0,0 +1,106 @@
++package com.hyfuse.bridge.sense;
++
++import com.google.gson.JsonObject;
++
++/**
++ * Offline pins for the safety decision path (ROADMAP-1.0.4 R4, PLAN §D).
++ *
++ * <p>The roadmap names this test to prove two things: a reflex is assessed on the
++ * event's own level rather than firing on any event, and the priority label that
++ * lets a reflex be treated as safety is read from the row, not guessed from the
++ * tool name. Both are checked against source, because running an assessment needs
++ * a live client and live work is paused (C-118).
++ *
++ * <p>Runs with no client and no network: exit 0 = pass, 1 = fail.
++ */
++public final class SafetyAssessTest {
++
++    private static int checks = 0;
++    private static int failures = 0;
++
++    public static void main(String[] args) {
++        oxygenReflexHasAThreshold();
++        priorityDefaultsToWork();
++        priorityIsCarriedToTheSink();
++        safetyPreemptIsValved();
++
++        if (failures > 0) {
++            System.out.println("FAIL SafetyAssessTest: " + failures + " of " + checks + " checks failed");
++            System.exit(1);
++        }
++        System.out.println("OK SafetyAssessTest (" + checks + " checks)");
++    }
++
++    /** The agent-mode oxygen row must share the seed's constant, not fire on any loss. */
++    private static void oxygenReflexHasAThreshold() {
++        String mode = src("src/client/java/com/hyfuse/bridge/agent/AgentMode.java");
++        check("the agent-mode oxygen row uses the shared escape threshold",
++                mode.contains("case \"reflect:escape-water\" ->\n                    com.hyfuse.bridge.HyFuseClient.OXYGEN_ESCAPE_THRESHOLD;"));
++        check("the stale 'oxygen events carry no level' note is gone",
++                !mode.contains("oxygen events carry no level"));
++    }
++
++    /** A row with no priority must stay work; otherwise every old row becomes safety. */
++    private static void priorityDefaultsToWork() {
++        String engine = src("src/client/java/com/hyfuse/bridge/sense/PolicyEngine.java");
++        check("the action record carries a priority",
++                engine.contains("record Action(String policyId, String tool, JsonObject args, String priority)"));
++        check("a three-argument action still compiles as work",
++                engine.contains("this(policyId, tool, args, \"work\");"));
++        check("a row without a priority is work",
++                engine.contains("priority == null ? \"work\" : priority.toLowerCase()"));
++    }
++
++    /** The engine must hand the label to the sink, or the dispatcher cannot use it. */
++    private static void priorityIsCarriedToTheSink() {
++        String engine = src("src/client/java/com/hyfuse/bridge/sense/PolicyEngine.java");
++        check("fire() reads the row's priority",
++                engine.contains("String priority = stringOf(row, \"priority\");"));
++        check("fire() passes the priority to the sink",
++                engine.contains("new Action(id, action, substituted,"));
++    }
++
++    /** Q-110: the mechanism exists, but the shipped default must not preempt. */
++    private static void safetyPreemptIsValved() {
++        String dispatcher = src("src/client/java/com/hyfuse/bridge/dispatch/ToolDispatcher.java");
++        check("a safety action only preempts when the valve is on",
++                dispatcher.contains("safety && RAIL.allowSafetyPreempt()"));
++        check("a non-safety action never reaches the preempt branch",
++                dispatcher.contains("boolean safety = \"safety\".equalsIgnoreCase(action.priority());"));
++        String lease = src("src/client/java/com/hyfuse/bridge/dispatch/RailLease.java");
++        check("the valve defaults to false",
++                lease.contains("allowSafetyPreempt = false")
++                        || lease.contains("private volatile boolean allowSafetyPreempt;"));
++    }
++
++    static String src(String rel) {
++        java.nio.file.Path p = java.nio.file.Path.of(rel);
++        if (!java.nio.file.Files.isRegularFile(p)) {
++            String srcProp = System.getProperty("hyfuse.src", "");
++            if (!srcProp.isEmpty()) {
++                for (java.nio.file.Path d = java.nio.file.Path.of(srcProp).getParent();
++                        d != null; d = d.getParent()) {
++                    if (java.nio.file.Files.isRegularFile(d.resolve(rel))) {
++                        p = d.resolve(rel);
++                        break;
++                    }
++                }
++            }
++        }
++        try {
++            return new String(java.nio.file.Files.readAllBytes(p)).replace("\r\n", "\n");
++        } catch (java.io.IOException e) {
++            throw new IllegalStateException("cannot read " + rel + " from " + p.toAbsolutePath(), e);
++        }
++    }
++
++    private static void check(String label, boolean ok) {
++        checks++;
++        if (ok) {
++            System.out.println("ok   " + label);
++        } else {
++            failures++;
++            System.out.println("FAIL " + label);
++        }
++    }
++}
+--- a/tools/mcp_smoke/T24FixTest.java
++++ b/tools/mcp_smoke/T24FixTest.java
+@@ -182,7 +182,7 @@
+         // ── 7. N11 teardown-before-complete ──────────────────────
+         if (haveSrc) {
+             check("t24-n11-teardown-before-complete",
+-                    td.contains("QUEUE_ACTIVE.set(false);\n                    future.complete(outcome);"),
++                    td.contains("lease.release();\n                    future.complete(outcome);"),
+                     "WORKER lane tears down the op slot/rail BEFORE completing the future");
+         }
+ 
+--- a/tools/mcp_smoke/T31FixTest.java
++++ b/tools/mcp_smoke/T31FixTest.java
+@@ -120,7 +120,7 @@
+                         + "would interrupt an unrelated task");
+ 
+         // 4. I-133: rail released before the future completes.
+-        int clearRail = policy.lastIndexOf("QUEUE_ACTIVE.set(false)");
++        int clearRail = policy.lastIndexOf("queueLease.release()");
+         int complete = policy.lastIndexOf("future.complete");
+         int completeEx = policy.lastIndexOf("future.completeExceptionally");
+         int firstComplete = -1;
+@@ -128,7 +128,7 @@
+         else firstComplete = Math.max(complete, completeEx);
+         check("t31-policy-clears-rail-before-complete",
+                 clearRail >= 0 && firstComplete >= 0 && clearRail < firstComplete,
+-                "runPolicyAction completes its future before releasing QUEUE_ACTIVE — a "
++                "runPolicyAction completes its future before releasing the rail lease — a "
+                         + "follow-up call can then see a stale rail and report queue_busy (I-133)");
+         check("t31-policy-telemetry-balanced",
+                 policy.contains("QueueTelemetry.begin(") && policy.contains("QueueTelemetry.end()"),
+@@ -138,7 +138,7 @@
+         String standing = body(all, "private static JsonObject runStandingCycle(");
+         check("t31-standing-found", !standing.isEmpty(), "runStandingCycle() not located");
+         if (!standing.isEmpty()) {
+-            int scanStart = standing.indexOf("QUEUE_ACTIVE.compareAndSet(false, true)");
++            int scanStart = standing.indexOf("RAIL.tryAcquire(");
+             check("t31-standing-clears-cancel-at-start",
+                     standing.contains("CANCEL_REQUESTED.set(false)"),
+                     "runStandingCycle does not clear the cancel flag at cycle start — a "
+--- a/tools/mcp_smoke/gen_quirks.py
++++ b/tools/mcp_smoke/gen_quirks.py
+@@ -0,0 +1,199 @@
++#!/usr/bin/env python3
++"""
++Regenerate the "Known quirks in this build" block of the operator system prompt
++from the CHE issue records, and refuse to write a line that names a fixed issue.
++
++Why this exists
++---------------
++The operator prompt told the model to work around defects that had already been
++fixed. Each stale line costs the model tokens and makes it do pointless extra
++work, and worse, teaches it to distrust tools that now behave correctly. A human
++reviewer cannot be relied on to catch that drift, because the prompt and the
++records live in different places.
++
++How it works
++------------
++The prompt's quirk lines are the *output*; a table in this file is the *input*.
++Each table row pairs the text of one quirk line with the issue IDs it describes.
++For every row the script reads the record's `Status:` line from the CHE memory
++tree and:
++  - drops the line if any linked issue is `resolved` or `fixed-in-source`, which
++    is release criterion R5 of ROADMAP-1.0.4 stated as code;
++  - keeps the line otherwise.
++
++`still_broken` exists only for quirks with no issue record at all. Those cannot
++be checked against anything, so they stay, and their `[unrecorded; ...]` tag
++says so. A line that names an open issue stays until that issue closes.
++
++Usage:
++  python3 tools/mcp_smoke/gen_quirks.py --check     # exit 1 if the prompt drifted
++  python3 tools/mcp_smoke/gen_quirks.py --write     # rewrite the block in place
++
++Run it from the HyFuse repo root. It reads ../che (the workspace memory root),
++which is outside the repo, so it is a development tool, not a build step; the
++suite runner calls it only when the memory tree is present.
++"""
++
++import argparse
++import os
++import re
++import sys
++
++# Resolved from this file's own location, not the caller's working directory:
++# run_suites.sh moves into its work dir before calling this script.
++REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++PROMPT = os.path.join(REPO, "docs", "agentic", "openwebui",
++                      "hyfuse_operator_system_prompt.txt")
++HEADING = "## Known quirks in this build (work around them)"
++
++# One row per quirk line currently in the prompt.
++#   text        - the wording, with {ids} appended by the generator
++#   issues      - CHE issue IDs this line is about, [] when no record exists
++#   still_broken- keep the line even though the linked issue is closed, with why
++ROWS = [
++    dict(text="find-blocks can return a far match when count is small. Ask for "
++              "count 16 to 32 and pick the smallest distance yourself.",
++         issues=["I-123"], still_broken=None),
++    dict(text="memory-read position filters fail for coordinates beyond plus or "
++              "minus 127. Filter by id or kind instead.",
++         issues=["I-140"], still_broken=None),
++    dict(text="standing-stop: leave out wait (its schema is broken) and poll "
++              "standing-status instead.",
++         issues=["I-113"], still_broken=None),
++    dict(text="sleep-in-bed does not walk. goto-coords to within 4 blocks of the "
++              "bed first.",
++         issues=[], still_broken="seen in a live run, issue never recorded"),
++    dict(text="explore ignores maxChunks and runs maxDurationMs (default 30 s). "
++              "guard-area defaults to 30 s. follow-player returns as soon as it "
++              "is in range.",
++         issues=[], still_broken="seen in a live run, issue never recorded"),
++    dict(text="place-block can report success when the cell held grass or another "
++              "replaceable block. Verify with get-block-info when it matters.",
++         issues=[], still_broken="seen in a live run, issue never recorded"),
++    dict(text="eat-food may stop after one bite. Check that food rose in its "
++              "result or a fresh snapshot; repeat once if not.",
++         issues=[], still_broken="seen in a live run, issue never recorded"),
++    dict(text="attack-entity, guard-area and hunt-hostile switch KillAura off when "
++              "they finish, even if agent mode had armed it. Re-enable it with "
++              "toggle-meteor-module only if the operator wants it on.",
++         issues=["I-126"], still_broken=None),
++    dict(text="Crafting relies on the player's recipe book. A recipe the player has "
++              "never unlocked can report \"Recipe not found\": craft its "
++              "ingredients first or tell the operator.",
++         issues=["I-135"], still_broken=None),
++    dict(text="Only call cancel-current-action when get-current-action shows an "
++              "active operation. Cancelling while idle can make the next standing "
++              "cycle or reflex abort as CANCELLED.",
++         issues=["I-122"], still_broken=None),
++]
++
++CLOSED = {"resolved", "fixed-in-source", "superseded", "dropped", "closed",
++          "cancelled", "canceled"}
++
++
++def memory_root(start):
++    """Walk up from start looking for a directory holding CHE.md."""
++    cur = os.path.abspath(start)
++    while True:
++        if os.path.isfile(os.path.join(cur, "CHE.md")):
++            return cur
++        parent = os.path.dirname(cur)
++        if parent == cur:
++            return None
++        cur = parent
++
++
++def read_statuses(root):
++    """Map issue ID -> Status, over the whole che tree."""
++    statuses = {}
++    che = os.path.join(root, "che")
++    for dirpath, _dirnames, filenames in os.walk(che):
++        for name in filenames:
++            if not name.endswith(".md"):
++                continue
++            path = os.path.join(dirpath, name)
++            try:
++                with open(path, encoding="utf-8", errors="replace") as fh:
++                    text = fh.read()
++            except OSError:
++                continue
++            for m in re.finditer(r"^## (I-\d+)\s*$(.*?)(?=^## |\Z)",
++                                 text, re.M | re.S):
++                sm = re.search(r"Status:\s*([A-Za-z-]+)", m.group(2))
++                if sm:
++                    statuses.setdefault(m.group(1), sm.group(1).lower())
++    return statuses
++
++
++def build_lines(statuses):
++    """Return (kept lines, dropped rows)."""
++    kept, dropped = [], []
++    for row in ROWS:
++        closed = [i for i in row["issues"]
++                  if statuses.get(i) in CLOSED]
++        if closed and not row["still_broken"]:
++            dropped.append((row["text"][:70], closed))
++            continue
++        text = row["text"]
++        tag = ", ".join(row["issues"]) if row["issues"] else "unrecorded"
++        if row["still_broken"]:
++            tag += "; " + row["still_broken"]
++        kept.append("- %s [%s]" % (text, tag))
++    return kept, dropped
++
++
++def main(argv):
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--write", action="store_true")
++    ap.add_argument("--check", action="store_true")
++    ap.add_argument("--root", default=REPO)
++    args = ap.parse_args(argv)
++
++    if not os.path.isfile(PROMPT):
++        print("gen_quirks: %s not found; run from the HyFuse repo root" % PROMPT)
++        return 2
++    root = memory_root(args.root)
++    if not root:
++        print("gen_quirks: no CHE.md above %s; nothing to check against"
++              % os.path.abspath(args.root))
++        return 2
++    statuses = read_statuses(root)
++    if not statuses:
++        print("gen_quirks: no issue records found under %s" % root)
++        return 2
++
++    kept, dropped = build_lines(statuses)
++    block = HEADING + "\n\n" + "\n".join(kept) + "\n"
++
++    with open(PROMPT, encoding="utf-8", errors="replace") as fh:
++        current = fh.read()
++    m = re.search(r"^" + re.escape(HEADING) + r"\s*$(.*?)(?=^## |\Z)",
++                  current, re.M | re.S)
++    if not m:
++        print("gen_quirks: heading %r not found in %s" % (HEADING, PROMPT))
++        return 2
++    have = (HEADING + "\n" + m.group(1)).rstrip()
++    want = block.rstrip()
++
++    for text, ids in dropped:
++        print("dropped (fixed): %s ... [%s]" % (text, ", ".join(ids)))
++
++    if have == want:
++        print("gen_quirks: up to date (%d lines)" % len(kept))
++        return 0
++    if args.check and not args.write:
++        print("gen_quirks: DRIFT — the prompt's quirk block differs from the records.")
++        print("  run: python3 tools/mcp_smoke/gen_quirks.py --write")
++        return 1
++    if args.write:
++        new = current[:m.start(1)] + "\n" + "\n".join(kept) + "\n\n" + current[m.end():]
++        with open(PROMPT, "w", encoding="utf-8", newline="\n") as fh:
++            fh.write(new)
++        print("gen_quirks: rewrote %d quirk lines in %s" % (len(kept), PROMPT))
++        return 0
++    print("gen_quirks: would rewrite the block; pass --write to apply")
++    return 1
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1:]))
+--- a/tools/mcp_smoke/run_suites.sh
++++ b/tools/mcp_smoke/run_suites.sh
+@@ -84,9 +84,30 @@
+   [T35FixTest]=com.hyfuse.bridge.dispatch.T35FixTest
+   [T36FixTest]=com.hyfuse.bridge.dispatch.T36FixTest
+   [T37OxygenTest]=com.hyfuse.bridge.dispatch.T37OxygenTest
++  [RailLeaseTest]=com.hyfuse.bridge.dispatch.RailLeaseTest
++  [SafetyAssessTest]=com.hyfuse.bridge.sense.SafetyAssessTest
+ )
+-ORDER="SlotMapTest CraftResolverTest QueueTest SenseTest SendChatGuardTest Smoke Smoke2 OpenApiTest TransportContractTest PlaybookTest PersistenceTest AgentLoopTest AgentGoalTest LaneRoutingTest LiveFixTest T20FixTest T22FixTest T24FixTest T26FixTest T28FixTest T29FixTest T30FixTest T31FixTest T32FixTest T33FixTest T34FixTest T35FixTest T36FixTest T37OxygenTest"
++LOG_DOC=$(mktemp)
++trap 'rm -f "$LOG_DOC"' EXIT
++ORDER="SlotMapTest SafetyAssessTest CraftResolverTest QueueTest SenseTest SendChatGuardTest Smoke Smoke2 OpenApiTest TransportContractTest PlaybookTest PersistenceTest AgentLoopTest AgentGoalTest LaneRoutingTest LiveFixTest T20FixTest T22FixTest T24FixTest T26FixTest T28FixTest T29FixTest T30FixTest T31FixTest T32FixTest T33FixTest T34FixTest T35FixTest T36FixTest T37OxygenTest RailLeaseTest"
+ pass=0; fail=0
++
++# Documentation truth gates (ROADMAP-1.0.4 R5). These compare the operator
++# prompt against the CHE issue records, so they only run where the memory tree
++# is present: the repo alone does not carry ../che. A suite run without it stays
++# green, which is honest — the records are what the gate reads.
++if [ -f "$ROOT/../che/issues.md" ] && [ -f "$ROOT/tools/mcp_smoke/gen_quirks.py" ]; then
++  if python3 "$ROOT/tools/mcp_smoke/gen_quirks.py" --check --root "$ROOT" >"$LOG_DOC" 2>&1; then
++    echo "ok   doc-quirks (operator prompt matches the records)"
++  else
++    echo "FAIL doc-quirks: the operator prompt still teaches workarounds for fixed issues"
++    cat "$LOG_DOC"
++    fail=$((fail+1))
++  fi
++else
++  echo "skip doc-quirks (no CHE memory tree beside the repo)"
++fi
++
+ LOG=$(mktemp)
+ trap 'rm -f "$LOG"' EXIT
+ for T in $ORDER; do

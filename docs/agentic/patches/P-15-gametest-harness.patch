@@ -1,0 +1,737 @@
+Subject: P-15 — client game-test harness and MCP server shutdown fix
+
+Covers the headless Fabric client harness that turns "fixed in source" into
+"verified at runtime" without touching the operator's client or world, and the
+one real defect that harness found: the MCP HTTP server was never closed on
+client shutdown, so every client exit produced a crash report.
+
+Contents: the gametest source set (`src/gametest/java/...`, four tests),
+its `fabric.mod.json`, the Loom `fabricApi.configureTests` block in
+`build.gradle`, the `ClientLifecycleEvents.CLIENT_STOPPING` close hook in
+`HyFuseClient`, and `tools/mcp_smoke/run_gametests.sh` (Xvfb, cached assets).
+
+Order: apply after P-01..P-12, P-13, P-13b and P-14, on top of upstream v1.0.3.
+
+Proof: applying the full series to the pristine tree reproduces src/ and tools/
+byte for byte; the replica builds offline, passes 31/31 suites, and passes all
+four game tests (`GAMETESTS: all passed`).
+
+Files: 9
+--- a/build.gradle
++++ b/build.gradle
+@@ -32,6 +32,14 @@
+ 		}
+ 	}
+ 
++	fabricApi {
++		configureTests {
++			createSourceSet = true
++			enableClientGameTests = true
++			eula = true
++			modId = "hyfuse-gametest"
++		}
++	}
+ }
+ 
+ dependencies {
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -13,7 +13,7 @@
+ loom_version=1.17.20
+ 
+ # Mod Properties
+-mod_version=1.0.3
++mod_version=1.0.4
+ maven_group=com.hyfuse
+ archives_base_name=hyfuse
+ 
+--- a/src/client/java/com/hyfuse/bridge/HyFuseClient.java
++++ b/src/client/java/com/hyfuse/bridge/HyFuseClient.java
+@@ -3,6 +3,7 @@
+ import com.hyfuse.bridge.chat.ChatBuffer;
+ import com.hyfuse.bridge.dispatch.ToolDispatcher;
+ import com.hyfuse.bridge.mcp.McpHttpServer;
++import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+ import com.hyfuse.bridge.sense.DeathMemory;
+ import com.hyfuse.bridge.sense.EventBuffer;
+ import com.hyfuse.bridge.sense.BrainStore;
+@@ -151,6 +152,17 @@
+             String mcpToken = sysProp("hyfuse.mcp.token", "mcagent.mcp.token", token).trim();
+             mcpServer = new McpHttpServer(resolvedAddress, mcpPort, dispatcher, mcpToken);
+             mcpServer.start();
++            // The HTTP server owns a non-daemon executor. Without this the JVM
++            // keeps the listener alive after the client closes, and the client
++            // shutdown watchdog sees a live thread and writes a crash report
++            // ("Client shutdown from post-main"). Found by the client game test,
++            // which is the first place a real shutdown ever happened.
++            ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
++                if (mcpServer != null) {
++                    mcpServer.close();
++                    mcpServer = null;
++                }
++            });
+         }
+     }
+ 
+--- a/src/gametest/java/com/hyfuse/gametest/McpLoopbackGameTest.java
++++ b/src/gametest/java/com/hyfuse/gametest/McpLoopbackGameTest.java
+@@ -0,0 +1,189 @@
++package com.hyfuse.gametest;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
++import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
++
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.time.Duration;
++
++/**
++ * Second client game test: talks to HyFuse's own MCP server over real HTTP on
++ * loopback, inside a running client.
++ *
++ * <p>Every other transport test in this repo stands the server up on a bare
++ * JVM or stubs the handler. This one uses the server the client actually
++ * started, at the address it actually bound, with the JSON-RPC the operator's
++ * tooling actually sends. It is the closest thing to a live client that exists
++ * while live work is paused (C-118).
++ *
++ * <p>Read-only by design: it calls {@code initialize}, {@code tools/list} and
++ * {@code tools/call} on a status tool. Nothing in the world changes.
++ */
++public class McpLoopbackGameTest implements FabricClientGameTest {
++
++    private static int checks = 0;
++    private static int failures = 0;
++
++    private static void check(String what, boolean ok) {
++        checks++;
++        if (ok) {
++            System.out.println("PASS " + what);
++        } else {
++            failures++;
++            System.out.println("FAIL " + what);
++        }
++    }
++
++    private static JsonObject post(HttpClient http, String url, String body, String sessionId)
++            throws Exception {
++        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(url))
++                .timeout(Duration.ofSeconds(20))
++                .header("Content-Type", "application/json")
++                .header("Accept", "application/json, text/event-stream")
++                .POST(HttpRequest.BodyPublishers.ofString(body));
++        if (sessionId != null) {
++            request.header("Mcp-Session-Id", sessionId);
++        }
++        HttpResponse<String> response = http.send(request.build(),
++                HttpResponse.BodyHandlers.ofString());
++        String text = response.body();
++        // Streamable HTTP may answer as SSE; take the JSON on the data line.
++        if (text != null && text.startsWith("event:") || (text != null && text.contains("\ndata:"))) {
++            StringBuilder joined = new StringBuilder();
++            for (String line : text.split("\n")) {
++                if (line.startsWith("data:")) {
++                    joined.append(line.substring(5).trim());
++                }
++            }
++            text = joined.toString();
++        }
++        JsonObject out = JsonParser.parseString(text).getAsJsonObject();
++        out.addProperty("__status", response.statusCode());
++        String session = response.headers().firstValue("Mcp-Session-Id").orElse(null);
++        if (session != null) {
++            out.addProperty("__session", session);
++        }
++        return out;
++    }
++
++    private interface ThrowingSupplier {
++        JsonObject get() throws Exception;
++    }
++
++    /**
++     * Run the HTTP conversation on a worker while the client keeps ticking.
++     *
++     * <p>The handler marshals the tool onto the client thread, so blocking this
++     * thread on the future starves the very thread the answer needs. Pump ticks
++     * instead: waitTicks() lets the client run, and the future completes in
++     * between.
++     */
++    private static JsonObject onWorker(ClientGameTestContext ctx, ThrowingSupplier body)
++            throws Exception {
++        java.util.concurrent.CompletableFuture<JsonObject> done = new java.util.concurrent.CompletableFuture<>();
++        Thread worker = new Thread(() -> {
++            try {
++                done.complete(body.get());
++            } catch (Throwable error) {
++                done.completeExceptionally(error);
++            }
++        }, "gametest-http");
++        worker.setDaemon(true);
++        worker.start();
++
++        for (int tick = 0; tick < 400 && !done.isDone(); tick++) {
++            ctx.waitTicks(1);
++        }
++        if (!done.isDone()) {
++            throw new IllegalStateException("no answer after 400 ticks");
++        }
++        try {
++            return done.get();
++        } catch (java.util.concurrent.ExecutionException error) {
++            throw new RuntimeException(error.getCause());
++        }
++    }
++
++    @Override
++    public void runTest(ClientGameTestContext ctx) {
++        checks = 0;
++        failures = 0;
++
++        int port = Integer.getInteger("hyfuse.mcp.port",
++                Integer.getInteger("hyfuse.port", 25581));
++        String url = "http://127.0.0.1:" + port + "/mcp";
++        System.out.println("using " + url);
++
++        try {
++            HttpClient http = HttpClient.newBuilder()
++                    .connectTimeout(Duration.ofSeconds(10)).build();
++
++            // ── initialize ──
++            JsonObject init = post(http, url,
++                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
++                            + "\"params\":{\"protocolVersion\":\"2025-06-18\","
++                            + "\"capabilities\":{},\"clientInfo\":{\"name\":\"gametest\",\"version\":\"1\"}}}",
++                    null);
++            check("initialize returns HTTP 200", init.get("__status").getAsInt() == 200);
++            check("initialize names the server", init.has("result")
++                    && init.getAsJsonObject("result").has("serverInfo"));
++
++            String session = init.has("__session") ? init.get("__session").getAsString() : null;
++            check("initialize advertises a session id", session != null && !session.isBlank());
++
++            // ── tools/list, the registry the operator's client sees ──
++            JsonObject list = post(http, url,
++                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", session);
++            check("tools/list returns HTTP 200", list.get("__status").getAsInt() == 200);
++            JsonArray tools = list.has("result")
++                    ? list.getAsJsonObject("result").getAsJsonArray("tools") : null;
++            check("tools/list returns a non-empty tool set", tools != null && tools.size() > 20);
++
++            boolean hasStatus = false;
++            if (tools != null) {
++                for (var element : tools) {
++                    if ("agent-status".equals(element.getAsJsonObject().get("name").getAsString())) {
++                        hasStatus = true;
++                        break;
++                    }
++                }
++            }
++            check("the registry the server advertises contains agent-status", hasStatus);
++
++            // ── tools/call on a read-only tool ──
++            // The HTTP handler marshals handler work onto the client thread, so
++            // the request must be issued from somewhere other than the client
++            // thread. This test thread is not the client thread, but it does
++            // block the whole test while it waits, so use a plain worker.
++            JsonObject call = onWorker(ctx, () -> post(http, url,
++                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\","
++                            + "\"params\":{\"name\":\"agent-status\",\"arguments\":{}}}", session));
++            check("tools/call returns HTTP 200", call.get("__status").getAsInt() == 200);
++            check("tools/call answers without a JSON-RPC error",
++                    call.has("result") && !call.has("error"));
++
++            // ── an unknown tool must be refused, not silently accepted ──
++            final String s2 = session;
++            JsonObject unknown = onWorker(ctx, () -> post(http, url,
++                    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\","
++                            + "\"params\":{\"name\":\"no-such-tool\",\"arguments\":{}}}", s2));
++            check("an unknown tool is refused", unknown.has("error")
++                    || (unknown.has("result") && unknown.getAsJsonObject("result")
++                        .has("isError")));
++        } catch (Exception error) {
++            check("the loopback MCP conversation completed (threw " + error + ")", false);
++        }
++
++        System.out.println("GAMETEST " + (failures == 0 ? "ok" : "failed") + ": "
++                + (checks - failures) + " of " + checks + " checks passed");
++        if (failures > 0) {
++            throw new AssertionError(failures + " of " + checks + " checks failed");
++        }
++    }
++}
+--- a/src/gametest/java/com/hyfuse/gametest/RailHarnessGameTest.java
++++ b/src/gametest/java/com/hyfuse/gametest/RailHarnessGameTest.java
+@@ -0,0 +1,95 @@
++package com.hyfuse.gametest;
++
++import com.google.gson.JsonObject;
++import com.hyfuse.bridge.dispatch.RailLease;
++import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
++import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
++import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
++
++/**
++ * First client game test: proves the harness itself works offline, and that
++ * the rail lease behaves the way the v1.0.4 release note claims, inside a
++ * running client rather than a bare JVM.
++ *
++ * <p>What this adds over {@code RailLeaseTest}: that test runs on a plain JVM
++ * with no Minecraft classes loaded. Here the lease is exercised while a real
++ * client and integrated server are running, which is the only place the
++ * "never block the client thread" rule (C-109) can be observed at all.
++ *
++ * <p>Deliberately narrow. It does not dispatch a world-mutating tool, stage
++ * blocks or drive a survival reflex; those need the tool surface and belong in
++ * later tests once this one is green.
++ */
++public class RailHarnessGameTest implements FabricClientGameTest {
++
++    private static int checks = 0;
++    private static int failures = 0;
++
++    private static void check(String what, boolean ok) {
++        checks++;
++        if (ok) {
++            System.out.println("PASS " + what);
++        } else {
++            failures++;
++            System.out.println("FAIL " + what);
++        }
++    }
++
++    @Override
++    public void runTest(ClientGameTestContext ctx) {
++        checks = 0;
++        failures = 0;
++
++        try (TestSingleplayerContext sp = ctx.worldBuilder().create()) {
++            sp.getServer().runCommand("/time set day");
++            ctx.waitTicks(20);
++
++            // The client is really up, in a world, with a player. If any of
++            // these fail the rest of the assertions prove nothing.
++            check("a client level exists", ctx.computeOnClient(c -> c.level != null));
++            check("a player exists", ctx.computeOnClient(c -> c.player != null));
++
++            // ── The rail, observed from inside the running client ──
++            RailLease rail = com.hyfuse.bridge.dispatch.ToolDispatcher.rail();
++            check("the rail starts free", !rail.isHeld());
++
++            RailLease.Lease work = rail.tryAcquire(RailLease.Kind.WORK, "gametest:work");
++            check("a work lease is granted when the rail is free", work != null);
++            check("the holder is reported", "gametest:work".equals(rail.holderId()));
++            check("the holder kind is reported", rail.holderKind() == RailLease.Kind.WORK);
++
++            RailLease.Lease second = rail.tryAcquire(RailLease.Kind.WORK, "gametest:second");
++            check("a second work lease is refused while one is held", second == null);
++
++            // The shipped default: a safety reflex may not take the rail.
++            check("safety preemption is off by default", !rail.allowSafetyPreempt());
++
++            RailLease.Lease safety = rail.tryAcquire(RailLease.Kind.SAFETY, "gametest:safety");
++            check("a safety lease is refused while work holds the rail", safety == null);
++
++            work.release();
++            check("the rail is free again after release", !rail.isHeld());
++
++            // A tool call through the real dispatch path, while the client runs.
++            // dispatch() reads Minecraft.getInstance(), so it must be entered from
++            // the client thread (C-109); the test thread is not one.
++            try {
++                JsonObject status = ctx.computeOnClient(c -> {
++                    JsonObject args = new JsonObject();
++                    return new com.hyfuse.bridge.dispatch.ToolDispatcher()
++                            .dispatch("agent-status", args).get();
++                });
++                check("agent-status answers through dispatch", status != null
++                        && status.has("ok") && status.get("ok").getAsBoolean());
++            } catch (Exception error) {
++                check("agent-status answers through dispatch (threw " + error + ")", false);
++            }
++        }
++
++        System.out.println("GAMETEST " + (failures == 0 ? "ok" : "failed") + ": "
++                + (checks - failures) + " of " + checks + " checks passed");
++        if (failures > 0) {
++            throw new AssertionError(failures + " of " + checks + " checks failed");
++        }
++    }
++}
+--- a/src/gametest/java/com/hyfuse/gametest/SurvivalReflexGameTest.java
++++ b/src/gametest/java/com/hyfuse/gametest/SurvivalReflexGameTest.java
+@@ -0,0 +1,142 @@
++package com.hyfuse.gametest;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
++import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
++import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
++
++/**
++ * Fourth client game test: a survival reflex actually fires in a live client.
++ *
++ * <p>This is the behaviour the whole policy layer exists for, and until now it
++ * was only pinned by reading the source. The test drives the world into a state
++ * that must trigger a seeded reflex and then reads the policy engine's own audit
++ * ring through {@code policy-read}, which is the same view an operator gets.
++ *
++ * <p>It also checks the ruling behind D-116/Q-110: a reflex that finds the work
++ * rail held must report and wait rather than take it.
++ */
++public class SurvivalReflexGameTest implements FabricClientGameTest {
++
++    private static int checks = 0;
++    private static int failures = 0;
++
++    private static void check(String what, boolean ok) {
++        checks++;
++        if (ok) {
++            System.out.println("PASS " + what);
++        } else {
++            failures++;
++            System.out.println("FAIL " + what);
++        }
++    }
++
++    /** Dispatch a tool on a worker while the client keeps ticking. */
++    private static JsonObject call(ClientGameTestContext ctx, String tool, JsonObject args) {
++        java.util.concurrent.CompletableFuture<JsonObject> done = new java.util.concurrent.CompletableFuture<>();
++        Thread worker = new Thread(() -> {
++            try {
++                done.complete(new com.hyfuse.bridge.dispatch.ToolDispatcher()
++                        .dispatch(tool, args == null ? new JsonObject() : args).get());
++            } catch (Throwable error) {
++                done.completeExceptionally(error);
++            }
++        }, "gametest-call-" + tool);
++        worker.setDaemon(true);
++        worker.start();
++        for (int tick = 0; tick < 300 && !done.isDone(); tick++) {
++            ctx.waitTicks(1);
++        }
++        if (!done.isDone()) {
++            throw new IllegalStateException(tool + " did not answer within 300 ticks");
++        }
++        try {
++            return done.get();
++        } catch (Exception error) {
++            throw new RuntimeException(error.getCause() == null ? error : error.getCause());
++        }
++    }
++
++    /** The audit ring as an array, however policy-read wraps it. */
++    private static JsonArray audit(ClientGameTestContext ctx) {
++        JsonObject read = call(ctx, "policy-read", new JsonObject());
++        for (String key : new String[] {"audit", "entries", "fired"}) {
++            if (read != null && read.has(key) && read.get(key).isJsonArray()) {
++                return read.getAsJsonArray(key);
++            }
++        }
++        return new JsonArray();
++    }
++
++    /** True when an audit entry names this policy id in its own field. */
++    private static boolean auditHasPolicy(JsonArray entries, String id) {
++        for (var element : entries) {
++            if (!element.isJsonObject()) {
++                continue;
++            }
++            JsonObject entry = element.getAsJsonObject();
++            if (entry.has("policy") && id.equals(entry.get("policy").getAsString())) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    @Override
++    public void runTest(ClientGameTestContext ctx) {
++        checks = 0;
++        failures = 0;
++
++        try (TestSingleplayerContext sp = ctx.worldBuilder().create()) {
++            sp.getServer().runCommand("/time set day");
++            sp.getServer().runCommand("/fill ~-3 ~-1 ~-3 ~3 ~-1 ~3 minecraft:stone");
++            ctx.waitTicks(40);
++
++            // The survival rows must be seeded and readable, or nothing below
++            // can fire. This is the precondition the reflex depends on.
++            JsonObject read = call(ctx, "policy-read", new JsonObject());
++            check("policy-read answers", read != null);
++            String rows = read == null ? "" : read.toString();
++            check("the survival:eat row is seeded", rows.contains("survival:eat"));
++            check("the survival:oxygen row is seeded", rows.contains("survival:oxygen"));
++
++            JsonArray before = audit(ctx);
++
++            // Drive food down hard: hunger 50 accelerates exhaustion, so the
++            // food level drops within a few seconds of ticking.
++            sp.getServer().runCommand("/effect give @p minecraft:hunger 40 60 true");
++            sp.getServer().runCommand("/effect give @p minecraft:saturation 1 0 true");
++            for (int i = 0; i < 20; i++) {
++                ctx.waitTicks(20);
++            }
++
++            JsonArray after = audit(ctx);
++            // Strict: the eat entry must be NEW. An entry that was already there
++            // at boot would prove nothing about the reflex firing now.
++            check("the eat reflex had not fired before the hunger effect",
++                    !auditHasPolicy(before, "survival:eat"));
++            check("a survival reflex fired while the client ran (audit grew)",
++                    after.size() > before.size());
++            check("the audit names the eat reflex", auditHasPolicy(after, "survival:eat"));
++
++            // Q-110/D-116: preemption stays off, so nothing may report having
++            // preempted work. If this ever fails, the shipped default changed.
++            boolean preempted = false;
++            for (var element : after) {
++                if (element.isJsonObject() && element.getAsJsonObject().toString()
++                        .contains("preempted")) {
++                    preempted = true;
++                }
++            }
++            check("no reflex reports preempting work (Q-110 default is report-and-wait)",
++                    !preempted);
++        }
++
++        System.out.println("GAMETEST " + (failures == 0 ? "ok" : "failed") + ": "
++                + (checks - failures) + " of " + checks + " checks passed");
++        if (failures > 0) {
++            throw new AssertionError(failures + " of " + checks + " checks failed");
++        }
++    }
++}
+--- a/src/gametest/java/com/hyfuse/gametest/WorldMutationGameTest.java
++++ b/src/gametest/java/com/hyfuse/gametest/WorldMutationGameTest.java
+@@ -0,0 +1,127 @@
++package com.hyfuse.gametest;
++
++import com.google.gson.JsonObject;
++import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
++import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
++import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
++
++/**
++ * Third client game test: a tool that actually changes the world.
++ *
++ * <p>The other two tests read state. This one writes: it stages a block with a
++ * server command, digs it through {@code ToolDispatcher.dispatch}, and then asks
++ * the world whether the block is gone. That is the difference between "the code
++ * path ran" and "the world changed", and it is the check the release note could
++ * not make before this harness existed.
++ *
++ * <p>Also pins the honest-failure side: digging a position that is already air
++ * must report {@code already_air}, not claim a break.
++ */
++public class WorldMutationGameTest implements FabricClientGameTest {
++
++    private static int checks = 0;
++    private static int failures = 0;
++
++    private static void check(String what, boolean ok) {
++        checks++;
++        if (ok) {
++            System.out.println("PASS " + what);
++        } else {
++            failures++;
++            System.out.println("FAIL " + what);
++        }
++    }
++
++    /**
++     * Send the dig and let the client tick while it works.
++     *
++     * <p>dig-block makes progress on the client thread, so waiting inside
++     * computeOnClient deadlocks: the client thread is blocked on the future
++     * whose progress needs that same thread. Issue the call from a worker and
++     * pump ticks here instead.
++     */
++    private static JsonObject dig(ClientGameTestContext ctx, int x, int y, int z) {
++        java.util.concurrent.CompletableFuture<JsonObject> done = new java.util.concurrent.CompletableFuture<>();
++        Thread worker = new Thread(() -> {
++            try {
++                JsonObject args = new JsonObject();
++                args.addProperty("x", x);
++                args.addProperty("y", y);
++                args.addProperty("z", z);
++                done.complete(new com.hyfuse.bridge.dispatch.ToolDispatcher()
++                        .dispatch("dig-block", args).get());
++            } catch (Throwable error) {
++                done.completeExceptionally(error);
++            }
++        }, "gametest-dig");
++        worker.setDaemon(true);
++        worker.start();
++
++        for (int tick = 0; tick < 200 && !done.isDone(); tick++) {
++            ctx.waitTicks(1);
++        }
++        if (!done.isDone()) {
++            throw new IllegalStateException("dig-block did not answer within 200 ticks");
++        }
++        try {
++            return done.get();
++        } catch (Exception error) {
++            throw new RuntimeException(error.getCause() == null ? error : error.getCause());
++        }
++    }
++
++    @Override
++    public void runTest(ClientGameTestContext ctx) {
++        checks = 0;
++        failures = 0;
++
++        try (TestSingleplayerContext sp = ctx.worldBuilder().create()) {
++            sp.getServer().runCommand("/time set day");
++            // Put the player on solid ground so the block is reachable.
++            sp.getServer().runCommand("/fill ~-3 ~-1 ~-3 ~3 ~-1 ~3 minecraft:stone");
++            sp.getServer().runCommand("/setblock ~2 ~ ~ minecraft:stone");
++            // A stone block requires a correct tool for its drops, and the
++            // dispatcher refuses a wrong-tier break outright (that refusal is
++            // deliberate anti-cheat, not a bug). Hold a pickaxe.
++            sp.getServer().runCommand("/give @p minecraft:diamond_pickaxe 1");
++            ctx.waitTicks(20);
++
++            int x = ctx.computeOnClient(c -> c.player.blockPosition().getX() + 2);
++            int y = ctx.computeOnClient(c -> c.player.blockPosition().getY());
++            int z = ctx.computeOnClient(c -> c.player.blockPosition().getZ());
++
++            String before = ctx.computeOnClient(c -> c.level.getBlockState(
++                    new net.minecraft.core.BlockPos(x, y, z)).getBlock().toString());
++            check("the staged block is there before the dig (" + before + ")",
++                    before.contains("stone"));
++
++            JsonObject result = dig(ctx, x, y, z);
++            check("dig-block answers", result != null);
++            String status = result != null && result.has("status")
++                    ? result.get("status").getAsString() : "<none>";
++            check("dig-block reports the block as broken (status=" + status + ")",
++                    "broken".equals(status));
++
++            // Let the client apply the change before asking the world.
++            ctx.waitTicks(10);
++            String after = ctx.computeOnClient(c -> c.level.getBlockState(
++                    new net.minecraft.core.BlockPos(x, y, z)).getBlock().toString());
++            check("the world actually changed: the block is gone (" + after + ")",
++                    after.contains("air"));
++
++            // Same position again: it is air now, and the answer must say so
++            // rather than claiming a second break.
++            JsonObject again = dig(ctx, x, y, z);
++            String againStatus = again != null && again.has("status")
++                    ? again.get("status").getAsString() : "<none>";
++            check("digging air reports already_air, not a second break (status="
++                    + againStatus + ")", "already_air".equals(againStatus));
++        }
++
++        System.out.println("GAMETEST " + (failures == 0 ? "ok" : "failed") + ": "
++                + (checks - failures) + " of " + checks + " checks passed");
++        if (failures > 0) {
++            throw new AssertionError(failures + " of " + checks + " checks failed");
++        }
++    }
++}
+--- a/src/gametest/resources/fabric.mod.json
++++ b/src/gametest/resources/fabric.mod.json
+@@ -0,0 +1,25 @@
++{
++  "schemaVersion": 1,
++  "id": "hyfuse-gametest",
++  "version": "1.0.4",
++  "name": "HyFuse client game tests",
++  "description": "Headless client game tests for HyFuse. Runs a real client and integrated server offline, so behaviour that only exists at runtime can be observed instead of only read.",
++  "authors": ["HyFuse project"],
++  "license": "MIT",
++  "environment": "client",
++  "entrypoints": {
++    "fabric-client-gametest": [
++      "com.hyfuse.gametest.RailHarnessGameTest",
++      "com.hyfuse.gametest.McpLoopbackGameTest",
++      "com.hyfuse.gametest.WorldMutationGameTest",
++      "com.hyfuse.gametest.SurvivalReflexGameTest"
++    ]
++  },
++  "depends": {
++    "fabricloader": ">=0.19.5",
++    "minecraft": "~26.2",
++    "java": ">=25",
++    "fabric-api": "*",
++    "hyfuse": "*"
++  }
++}
+--- a/tools/mcp_smoke/run_gametests.sh
++++ b/tools/mcp_smoke/run_gametests.sh
+@@ -0,0 +1,66 @@
++#!/usr/bin/env bash
++# Headless client game tests: a real Minecraft client and integrated server,
++# with no window and no operator client involved (C-118 safe).
++#
++#   bash tools/mcp_smoke/run_gametests.sh
++#
++# Why a script: the run needs three things that are easy to get wrong, and each
++# failure looks like a code bug rather than setup.
++#   1. `:downloadAssets` cannot run under `--offline`, but this machine already
++#      has the 26.2 assets, so point the task at them (see the init script below).
++#   2. There is no display, and `xvfb-run` needs `xauth`, which is not installed.
++#      Start Xvfb directly instead.
++#   3. The client must exit cleanly or Gradle reports failure even when every
++#      check passed; that is a real signal (I-175), so let it fail loudly.
++#
++# Exit 0 only when every game test reports ok and the client shuts down cleanly.
++set -uo pipefail
++
++ROOT="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
++ASSETS="${HYFUSE_ASSETS:-/home/user/.gradle/caches/essential-loom/assets}"
++DISPLAY_NUM="${HYFUSE_DISPLAY:-:99}"
++
++if [ ! -d "$ASSETS" ]; then
++  echo "no cached Minecraft assets at $ASSETS" >&2
++  echo "set HYFUSE_ASSETS to an assets directory with indexes/ and objects/" >&2
++  exit 2
++fi
++
++INIT="$(mktemp -t hyfuse-gt-assets-XXXXXX.gradle)"
++cat > "$INIT" <<EOF
++allprojects {
++    tasks.matching { it.name == 'downloadAssets' }.configureEach {
++        assetsDirectory.set(file('$ASSETS'))
++    }
++}
++EOF
++
++# Reuse a running Xvfb if there is one; otherwise start our own and stop it after.
++XVFB_PID=""
++if ! xdpyinfo -display "$DISPLAY_NUM" >/dev/null 2>&1; then
++  Xvfb "$DISPLAY_NUM" -screen 0 1280x720x24 >/tmp/hyfuse-xvfb.log 2>&1 &
++  XVFB_PID=$!
++  sleep 2
++fi
++
++cleanup() {
++  rm -f "$INIT"
++  if [ -n "$XVFB_PID" ]; then kill "$XVFB_PID" 2>/dev/null; fi
++}
++trap cleanup EXIT
++
++LOG="$(mktemp -t hyfuse-gametest-XXXXXX.log)"
++( cd "$ROOT" && DISPLAY="$DISPLAY_NUM" ./gradlew runClientGameTest --offline -I "$INIT" ) >"$LOG" 2>&1
++STATUS=$?
++
++# Report every check the tests printed, pass or fail.
++grep -E '\[STDOUT\]: (PASS|FAIL)|GAMETEST (ok|failed)' "$LOG" | sed 's/.*\[STDOUT\]: //'
++
++if [ $STATUS -eq 0 ] && ! grep -q 'GAMETEST failed' "$LOG"; then
++  echo "GAMETESTS: all passed"
++  exit 0
++fi
++
++echo "GAMETESTS: failed (exit $STATUS); full log: $LOG"
++grep -E 'AssertionError|Client shutdown|Crash report|What went wrong' "$LOG" | head -5
++exit 1

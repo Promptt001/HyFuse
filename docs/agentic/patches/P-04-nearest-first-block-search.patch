@@ -1,0 +1,130 @@
+# P-04 — find-blocks and get-to-block return the NEAREST match (CHE I-123, T-108)
+#
+# Status: PROPOSED, UNBUILT. Generated 2026-10-24 against upstream
+# HyFuse-main.zip (sha256 1de23adb...f40e). Apply with patch -p1 from the
+# repo root, then build + 21 suites. Pinned by the workspace-only suite
+# T32FixTest (offline source pins; not part of the series).
+#
+# Adds WorldTools.nearestMatchingBlocks (Chebyshev-shell scan with an exact
+# early exit) and uses it in find-blocks and queueGetToBlock. Results are
+# sorted by Euclidean distance; get-to-block keeps its Manhattan re-sort.
+# Cost: never worse than the old full scan; much cheaper when a match is
+# close. The full-radius worst case (no match, radius 128) still runs in
+# one client-thread hop — that is I-124 / T-123 (scan budgets), not fixed here.
+# Suggested offline check: a fake level predicate with matches at (10,0,0)
+# and (1,0,0) must return (1,0,0) first for count 1.
+--- a/src/client/java/com/hyfuse/bridge/dispatch/QueueLegs.java
++++ b/src/client/java/com/hyfuse/bridge/dispatch/QueueLegs.java
+@@ -553,20 +553,11 @@
+ 
+         BlockPos origin = callOnClient(client, () -> client.player.blockPosition());
+         // Scan for matching blocks on the client thread.
+-        java.util.List<BlockPos> found = callOnClient(client, () -> {
+-            ClientLevel level = client.level;
+-            java.util.List<BlockPos> hits = new ArrayList<>();
+-            for (int dx = -maxDistance; dx <= maxDistance && hits.size() < 64; dx++) {
+-                for (int dy = -maxDistance; dy <= maxDistance && hits.size() < 64; dy++) {
+-                    for (int dz = -maxDistance; dz <= maxDistance && hits.size() < 64; dz++) {
+-                        BlockPos pos = origin.offset(dx, dy, dz);
+-                        String simple = simpleBlockName(level.getBlockState(pos));
+-                        if (matchNames.contains(simple)) hits.add(pos);
+-                    }
+-                }
+-            }
+-            return hits;
+-        });
++        // I-123: nearest-first shell scan (the old 64-hit x-major scan could
++        // miss the closest target when many matches were in range).
++        java.util.List<BlockPos> found = callOnClient(client, () ->
++                nearestMatchingBlocks(client.level, origin, maxDistance, 8,
++                        state -> matchNames.contains(simpleBlockName(state))));
+         if (found.isEmpty()) {
+             JsonObject r = new JsonObject();
+             r.addProperty("ok", false); r.addProperty("reason", "no_known_targets");
+--- a/src/client/java/com/hyfuse/bridge/dispatch/WorldTools.java
++++ b/src/client/java/com/hyfuse/bridge/dispatch/WorldTools.java
+@@ -32,6 +32,45 @@
+ 
+     static final int MAX_FIND_BLOCK_COUNT = 256;
+ 
++    /**
++     * I-123 (CHE): nearest-first block search. The old scans walked the cube
++     * in x-major order and stopped at the hit cap BEFORE sorting, so
++     * find-blocks (default count 1) returned the west-most match in range,
++     * not the nearest. This walks Chebyshev shells r = 0..radius, visiting
++     * only the shell surface (O(r^2) per shell), keeps at most maxCount best
++     * hits, and stops as soon as no unvisited cell can be closer than the
++     * current maxCount-th hit (every cell in shell r is at least r away).
++     * Call on the client thread (it reads the level directly).
++     */
++    static List<BlockPos> nearestMatchingBlocks(ClientLevel level, BlockPos origin, int radius,
++            int maxCount, java.util.function.Predicate<BlockState> match) {
++        List<BlockPos> hits = new ArrayList<>();
++        if (maxCount < 1) maxCount = 1;
++        java.util.Comparator<BlockPos> byDistance =
++                java.util.Comparator.comparingDouble(p -> p.distSqr(origin));
++        double cutoff = Double.MAX_VALUE;
++        for (int r = 0; r <= radius; r++) {
++            if (hits.size() >= maxCount && (double) r * r > cutoff) break;
++            for (int dx = -r; dx <= r; dx++) {
++                for (int dy = -r; dy <= r; dy++) {
++                    boolean onFace = Math.abs(dx) == r || Math.abs(dy) == r;
++                    int step = onFace ? 1 : Math.max(1, 2 * r);
++                    for (int dz = -r; dz <= r; dz += step) {
++                        BlockPos pos = origin.offset(dx, dy, dz);
++                        if (match.test(level.getBlockState(pos))) hits.add(pos);
++                    }
++                }
++            }
++            if (hits.size() >= maxCount) {
++                hits.sort(byDistance);
++                if (hits.size() > maxCount) hits.subList(maxCount, hits.size()).clear();
++                cutoff = hits.get(maxCount - 1).distSqr(origin);
++            }
++        }
++        hits.sort(byDistance);
++        return hits.size() > maxCount ? new ArrayList<>(hits.subList(0, maxCount)) : hits;
++    }
++
+     static JsonObject getWorldTime(Minecraft client, JsonObject args) {
+         ClientLevel level = client.level;
+         long dayTime = level.getOverworldClockTime();
+@@ -162,26 +201,19 @@
+         int radius = Math.min(maxDistance, 128);
+ 
+         List<JsonObject> found = new ArrayList<>();
+-        for (int dx = -radius; dx <= radius && found.size() < maxCount; dx++) {
+-            for (int dy = -radius; dy <= radius && found.size() < maxCount; dy++) {
+-                for (int dz = -radius; dz <= radius && found.size() < maxCount; dz++) {
+-                    BlockPos pos = origin.offset(dx, dy, dz);
+-                    BlockState state = level.getBlockState(pos);
+-                    String name = blockRegistryName(state);
+-                    if (name.equals(targetName) || name.endsWith(":" + targetName)) {
+-                        JsonObject entry = new JsonObject();
+-                        entry.addProperty("x", pos.getX());
+-                        entry.addProperty("y", pos.getY());
+-                        entry.addProperty("z", pos.getZ());
+-                        entry.addProperty("block", name);
+-                        double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+-                        entry.addProperty("distance", dist);
+-                        found.add(entry);
+-                    }
+-                }
+-            }
++        // I-123: nearest-first (was: first hits in x-major order).
++        for (BlockPos pos : nearestMatchingBlocks(level, origin, radius, maxCount, state -> {
++            String n = blockRegistryName(state);
++            return n.equals(targetName) || n.endsWith(":" + targetName);
++        })) {
++            JsonObject entry = new JsonObject();
++            entry.addProperty("x", pos.getX());
++            entry.addProperty("y", pos.getY());
++            entry.addProperty("z", pos.getZ());
++            entry.addProperty("block", blockRegistryName(level.getBlockState(pos)));
++            entry.addProperty("distance", Math.sqrt(pos.distSqr(origin)));
++            found.add(entry);
+         }
+-        found.sort((a, b) -> Double.compare(a.get("distance").getAsDouble(), b.get("distance").getAsDouble()));
+         JsonArray results = new JsonArray();
+         for (JsonObject entry : found) {
+             results.add(entry);

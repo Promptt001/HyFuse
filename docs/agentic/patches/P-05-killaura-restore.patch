@@ -1,0 +1,89 @@
+# P-05 — combat tools restore KillAura instead of disarming agent_mode (CHE I-126, T-113)
+#
+# Status: PROPOSED, UNBUILT. Generated 2026-10-24 against upstream
+# HyFuse-main.zip (sha256 1de23adb...f40e). Apply with patch -p1 from the
+# repo root, then build + 21 suites. Pinned by the workspace-only suite
+# T33FixTest (offline source pins; not part of the series).
+#
+# attack-entity, hunt-hostile and guard-area enabled KillAura and disabled
+# it in finally even when agent_mode had armed it. They now record whether
+# it was already on (Meteor state, or AgentMode.isOn()) and only switch it
+# off when it was off before. isMeteorModuleActive lives in MeteorTools,
+# which CombatTools and QueueLegs already import statically (grep-checked
+# 2026-10-24).
+# Live check: /hyfuse set agent_mode on; attack-entity zombie; afterwards
+# list-meteor-modules filter kill shows kill-aura still active.
+--- a/src/client/java/com/hyfuse/bridge/dispatch/CombatTools.java
++++ b/src/client/java/com/hyfuse/bridge/dispatch/CombatTools.java
+@@ -78,6 +78,11 @@
+         boolean approached = false;
+         long approachMs = 0L;
+ 
++        // I-126 (CHE): remember whether KillAura was already on (agent_mode
++        // arms it for the whole session) so the finally below restores the
++        // prior state instead of disarming it unconditionally.
++        final boolean keepKillAura = isMeteorModuleActive(client, "kill-aura")
++                || com.hyfuse.bridge.agent.AgentMode.isOn();
+         try {
+             // ── Defect 2: KillAura-led combat (hunt-hostile pattern,
+             // live-verified clearing 6 skeletons in <15s). Enable before the
+@@ -151,8 +156,9 @@
+             Thread.currentThread().interrupt(); checkCancelled();
+             outcome = "interrupted";
+         } finally {
+-            // Defect 2: never leave KillAura active between calls.
+-            toggleMeteorModuleByName(client, "kill-aura", false);
++            // Defect 2: never leave KillAura active between calls — unless
++            // it was on before this call (I-126: agent_mode / operator).
++            if (!keepKillAura) toggleMeteorModuleByName(client, "kill-aura", false);
+             callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+         }
+ 
+--- a/src/client/java/com/hyfuse/bridge/dispatch/QueueLegs.java
++++ b/src/client/java/com/hyfuse/bridge/dispatch/QueueLegs.java
+@@ -93,6 +93,9 @@
+ 
+         // Enable KillAura before approach — its tick handler will attack the target
+         // as soon as it enters range, even while Baritone is pathing toward it.
++        // I-126: remember the prior state so the finally restores it.
++        final boolean keepKillAura = isMeteorModuleActive(client, "kill-aura")
++                || com.hyfuse.bridge.agent.AgentMode.isOn();
+         toggleMeteorModuleByName(client, "kill-aura", true);
+ 
+         callOnClient(client, () -> {
+@@ -143,8 +146,9 @@
+             Thread.currentThread().interrupt(); checkCancelled();
+             reason = "interrupted";
+         } finally {
+-            // Disable KillAura after the hunt — don't leave it active between tasks.
+-            toggleMeteorModuleByName(client, "kill-aura", false);
++            // Disable KillAura after the hunt — don't leave it active between
++            // tasks, unless it was already on before (I-126: agent_mode).
++            if (!keepKillAura) toggleMeteorModuleByName(client, "kill-aura", false);
+             callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+         }
+ 
+@@ -812,6 +816,9 @@
+         // hostile that enters range while we hold the post or chase (mirrors
+         // queueHuntHostile, v0.19.1). Direct melee below stays as fallback for
+         // when Meteor/kill-aura is absent or targeting something else.
++        // I-126: remember the prior state so the finally restores it.
++        final boolean keepKillAura = isMeteorModuleActive(client, "kill-aura")
++                || com.hyfuse.bridge.agent.AgentMode.isOn();
+         toggleMeteorModuleByName(client, "kill-aura", true);
+ 
+         long start = System.currentTimeMillis();
+@@ -899,9 +906,10 @@
+             }
+         } catch (InterruptedException ie) { Thread.currentThread().interrupt(); checkCancelled(); }
+         finally {
+-            // Always disable KillAura on exit — don't leave it active between
+-            // tasks (same cleanup discipline as queueHuntHostile).
+-            toggleMeteorModuleByName(client, "kill-aura", false);
++            // Disable KillAura on exit — don't leave it active between tasks
++            // (same discipline as queueHuntHostile), unless it was already on
++            // before this call (I-126: agent_mode / operator choice).
++            if (!keepKillAura) toggleMeteorModuleByName(client, "kill-aura", false);
+             callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+         }
+ 

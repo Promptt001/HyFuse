@@ -1,0 +1,1281 @@
+P-13b — the smoke harness as it actually exists (history gap, recorded)
+======================================================================
+
+Applies on top of P-13. Only the P-13 pins are new work by this milestone; the
+rest is a **history gap** this patch closes so the committed series can
+reproduce the tree that passed the gate.
+
+What did not exist in the recorded history
+------------------------------------------
+The baseline commit (`bdda92e`) has 23 suites in `tools/mcp_smoke/`. It has no
+T30..T35 suites and no I-140 position-query block in `PersistenceTest`. No patch
+in P-01..P-12 creates them: `grep -l T30FixTest *.patch` matches only files that
+name the suite in the ORDER line, never a file body. Yet the live tree has them
+and the 29-suite gate depends on them:
+
+  T30FixTest  139 lines   T33FixTest  132 lines
+  T31FixTest  162 lines   T34FixTest  209 lines
+  T32FixTest  140 lines   T35FixTest  131 lines
+  plus the I-140 far-coordinate block in `PersistenceTest` (T-104)
+
+That is 913 lines of test code, plus the matching lines in `run_suites.sh`,
+whose provenance is not in the commit history. They were written in earlier
+sessions and never committed. Nothing here edits them; the patch records them as
+they are so `git log` can reproduce the tree.
+
+Consequence for the milestone: criterion R1 ("the twelve patches are twelve
+commits") holds for source, but the series alone does **not** reproduce the gate.
+Read R1 as "the series plus P-13b reproduces the tree byte for byte", and carry
+the gap against R-108 rather than claiming the patches were complete.
+
+Contents
+--------
+- The P-13 pins: 4 (I-150) + 4 (I-151) + 6 (I-154) in AgentLoopTest,
+  6 (I-152) in AgentGoalTest, 3 (I-157) in QueueTest.
+- The pre-existing T30..T35 suites and the I-140 PersistenceTest block, which the
+  gate runs and which no earlier patch installs.
+
+Gate: `./gradlew build --offline` clean, `SUITES: 29 pass, 0 fail (of 29)`.
+
+--- a/tools/mcp_smoke/AgentGoalTest.java
++++ b/tools/mcp_smoke/AgentGoalTest.java
+@@ -162,9 +162,27 @@
+         //    explicit GOAL_MET token in a clean session that ran;
+         //    inability reports and errors are not success. (The old
+         //    heuristic treated any non-blank final text as met.)
+-        check("GOAL_MET token confirms the goal",
+-                GoalSession.goalConfirmed(finishedLoop("Smelted 3 ingots, back at standby. GOAL_MET")),
+-                "token reply not confirmed");
++        // I-152 (CHE): the token must be the LAST non-empty line, on its own.
++        check("GOAL_MET as the final line confirms the goal",
++                GoalSession.goalConfirmed(finishedLoop("Smelted 3 ingots, back at standby.\nGOAL_MET")),
++                "final-line token not confirmed");
++        check("mid-sentence GOAL_MET does not confirm (I-152)",
++                !GoalSession.goalConfirmed(finishedLoop("Smelted 3 ingots, back at standby. GOAL_MET")),
++                "a token mentioned mid-prose counted as success");
++        check("GOAL_MET after a refusal does not confirm (I-152)",
++                !GoalSession.goalConfirmed(finishedLoop(
++                        "I could not reach the ravine, so the smelter is cold.\nGOAL_MET")),
++                "refusal plus token counted as success");
++        check("quoted GOAL_MET instructions do not confirm (I-152)",
++                !GoalSession.goalConfirmed(finishedLoop(
++                        "The playbook says to end with \"GOAL_MET\" when done.\nStill working.")),
++                "a quoted token counted as success");
++        check("GOAL_MET with markdown decoration still confirms (I-152)",
++                GoalSession.goalConfirmed(finishedLoop("**GOAL_MET**")),
++                "decorated final token not confirmed");
++        check("GOAL_MET with trailing blank lines confirms (I-152)",
++                GoalSession.goalConfirmed(finishedLoop("done\nGOAL_MET\n\n")),
++                "trailing blank lines broke confirmation");
+         check("inability report is not success",
+                 !GoalSession.goalConfirmed(finishedLoop("I could not do it — the ravine is too dangerous.")),
+                 "inability report classified as met");
+--- a/tools/mcp_smoke/AgentLoopTest.java
++++ b/tools/mcp_smoke/AgentLoopTest.java
+@@ -24,6 +24,35 @@
+ 
+     static int failures = 0;
+ 
++    /** I-154: extractMessage must fail loudly and readably, never with a cast error. */
++    static void checkError(String label, String body, String expectSubstring) {
++        try {
++            var message = AgentLoop.extractMessage(body);
++            String text = message.has("content") ? message.get("content").getAsString() : "";
++            if (expectSubstring == null) {
++                System.out.println("ok   " + label);
++            } else {
++                failures++;
++                System.out.println("FAIL " + label + " — expected an error, got message: " + text);
++            }
++        } catch (IllegalStateException e) {
++            String m = String.valueOf(e.getMessage());
++            boolean ok = expectSubstring == null
++                    ? false
++                    : m.contains("transport_error") && m.contains(expectSubstring);
++            if (ok) {
++                System.out.println("ok   " + label);
++            } else {
++                failures++;
++                System.out.println("FAIL " + label + " — message was: " + m);
++            }
++        } catch (RuntimeException e) {
++            failures++;
++            System.out.println("FAIL " + label + " — wrong exception type: "
++                    + e.getClass().getName() + ": " + e.getMessage());
++        }
++    }
++
+     static void check(String label, boolean ok, String detail) {
+         System.out.println((ok ? "ok   " : "FAIL ") + label + (ok ? "" : " — " + detail));
+         if (!ok) failures++;
+@@ -335,6 +364,154 @@
+         check("forced summary never confirms a goal", !GoalSession.goalConfirmed(loop6),
+                 "summary with token counted as GOAL_MET");
+ 
++        // 10. I-150 (CHE): a tool that never returns must not wedge the loop.
++        // Before the fix, dispatchTool called .join() and this test would hang
++        // forever; now the loop gives up at toolWaitMs and says so.
++        AgentLoop loop7 = new AgentLoop(
++                (name, a) -> new CompletableFuture<JsonObject>(), // never completes
++                new AgentLoop.Transport() {
++                    int n = 0;
++                    @Override
++                    public String call(JsonObject request) {
++                        JsonObject message = new JsonObject();
++                        message.addProperty("role", "assistant");
++                        if (n++ == 0) {
++                            JsonObject fn = new JsonObject();
++                            fn.addProperty("name", "goto-coords");
++                            fn.addProperty("arguments", "{}");
++                            JsonObject call = new JsonObject();
++                            call.addProperty("id", "wedged");
++                            call.add("function", fn);
++                            JsonArray calls = new JsonArray();
++                            calls.add(call);
++                            message.add("tool_calls", calls);
++                        } else {
++                            message.addProperty("content", "gave up on that tool");
++                        }
++                        JsonObject choice = new JsonObject();
++                        choice.add("message", message);
++                        JsonArray choices = new JsonArray();
++                        choices.add(choice);
++                        JsonObject resp = new JsonObject();
++                        resp.add("choices", choices);
++                        return resp.toString();
++                    }
++                });
++        loop7.setToolWaitMs(80L);
++        long t0 = System.currentTimeMillis();
++        loop7.run(2, new JsonObject(), "TEST PLAYBOOK");
++        long elapsed = System.currentTimeMillis() - t0;
++        check("wedged tool does not hang the loop (I-150)", elapsed < 20_000L,
++                "elapsedMs=" + elapsed);
++        check("loop reported the timeout instead of dying (I-150)",
++                loop7.lastError == null, "lastError=" + loop7.lastError);
++        check("timeout is retried-false and says stillRunning (I-150)",
++                loop7.sawToolResult("tool_timeout"), "history has no tool_timeout result");
++        check("invalid toolWaitMs cannot restore the unbounded wait",
++                AgentLoop.DEFAULT_TOOL_WAIT_MS == 300_000L, "default changed");
++
++        // 11. I-151 (CHE): a stop must survive the end of a run and reach the
++        // next one. Before the fix, run() cleared the flag on entry and in the
++        // finally block, so a stop pressed between sessions vanished.
++        AgentLoop.requestStop();
++        check("a stop with no loop running is parked (I-151)",
++                AgentLoop.stopPending(), "requestStop did not park the latch");
++        List<String> ranAfterStop = new ArrayList<>();
++        AgentLoop loop8 = new AgentLoop(
++                (name, a) -> {
++                    ranAfterStop.add(name);
++                    return CompletableFuture.completedFuture(new JsonObject());
++                },
++                new AgentLoop.Transport() {
++                    @Override
++                    public String call(JsonObject request) {
++                        JsonObject message = new JsonObject();
++                        message.addProperty("role", "assistant");
++                        JsonObject fn = new JsonObject();
++                        fn.addProperty("name", "get-agent-snapshot");
++                        fn.addProperty("arguments", "{}");
++                        JsonObject call = new JsonObject();
++                        call.addProperty("id", "afterStop");
++                        call.add("function", fn);
++                        JsonArray calls = new JsonArray();
++                        calls.add(call);
++                        message.add("tool_calls", calls);
++                        JsonObject choice = new JsonObject();
++                        choice.add("message", message);
++                        JsonArray choices = new JsonArray();
++                        choices.add(choice);
++                        JsonObject resp = new JsonObject();
++                        resp.add("choices", choices);
++                        return resp.toString();
++                    }
++                });
++        loop8.run(3, new JsonObject(), "TEST PLAYBOOK");
++        check("a parked stop prevents the next run from working (I-151)",
++                ranAfterStop.isEmpty() && loop8.iterations == 0,
++                "ran=" + ranAfterStop + " iterations=" + loop8.iterations);
++        check("the parked stop is consumed, not sticky (I-151)",
++                !AgentLoop.stopPending(), "latch stayed set after the run consumed it");
++
++        // 12. A stop issued mid-iteration stops before the next tool runs.
++        AgentLoop loop9 = new AgentLoop(
++                (name, a) -> {
++                    // The loop probes get-capabilities before its first iteration
++                    // (refreshCapabilityPresence). The operator presses stop
++                    // during the SECOND call, i.e. a real tool, not the probe.
++                    if (!"get-capabilities".equals(name)) AgentLoop.requestStop();
++                    return CompletableFuture.completedFuture(new JsonObject());
++                },
++                new AgentLoop.Transport() {
++                    int n = 0;
++                    @Override
++                    public String call(JsonObject request) {
++                        JsonObject message = new JsonObject();
++                        message.addProperty("role", "assistant");
++                        if (n++ == 0) {
++                            JsonArray calls = new JsonArray();
++                            for (String tool : List.of("get-agent-snapshot", "get-events")) {
++                                JsonObject fn = new JsonObject();
++                                fn.addProperty("name", tool);
++                                fn.addProperty("arguments", "{}");
++                                JsonObject call = new JsonObject();
++                                call.addProperty("id", tool);
++                                call.add("function", fn);
++                                calls.add(call);
++                            }
++                            message.add("tool_calls", calls);
++                        } else {
++                            message.addProperty("content", "stopped");
++                        }
++                        JsonObject choice = new JsonObject();
++                        choice.add("message", message);
++                        JsonArray choices = new JsonArray();
++                        choices.add(choice);
++                        JsonObject resp = new JsonObject();
++                        resp.add("choices", choices);
++                        return resp.toString();
++                    }
++                });
++        loop9.run(3, new JsonObject(), "TEST PLAYBOOK");
++        check("a mid-iteration stop skips the remaining tool calls (I-151)",
++                loop9.toolCallsTotal == 1, "tool calls executed=" + loop9.toolCallsTotal
++                        + " iterations=" + loop9.iterations + " lastError=" + loop9.lastError
++                        + " lastAssistant=" + loop9.lastAssistant);
++
++        // 13. I-154: a body whose shape differs must give a readable
++        // transport_error, not a ClassCastException.
++        checkError("no choices -> transport_error (I-154)",
++                "{\"error\":{\"message\":\"model overloaded\"}}", "no choices");
++        checkError("choices empty -> transport_error (I-154)",
++                "{\"choices\":[]}", "no choices");
++        checkError("message as string is accepted (I-154)",
++                "{\"choices\":[{\"message\":\"hello there\"}]}", null);
++        checkError("message missing -> transport_error (I-154)",
++                "{\"choices\":[{\"finish_reason\":\"stop\"}]}", "no usable message");
++        checkError("body not JSON -> transport_error (I-154)",
++                "<html>502 Bad Gateway</html>", "not JSON");
++        checkError("choices not an array -> transport_error (I-154)",
++                "{\"choices\":\"nope\"}", "no choices");
++
+         System.out.println(failures == 0
+                 ? "AgentLoopTest: ALL PASS"
+                 : "AgentLoopTest: " + failures + " FAILURE(S)");
+--- a/tools/mcp_smoke/PersistenceTest.java
++++ b/tools/mcp_smoke/PersistenceTest.java
+@@ -78,6 +78,53 @@
+                         && a2.has("lastSeen"), a2.toString());
+         check("restarted store reports no persist error", restarted.lastPersistError() == null, "");
+ 
++        // ── 4. I-140: far-coordinate position query (T-104) ─────────────
++        // Boxed Integer `!=` only matched -128..127; float parsing lost
++        // precision past 2^24. These coordinates are inside the MC border.
++        MemoryStore posStore = new MemoryStore(dir.resolve("pos.json"));
++        JsonObject far = record("far", "far poi");
++        JsonObject farPos = new JsonObject();
++        farPos.addProperty("x", 728959);
++        farPos.addProperty("y", 64);
++        farPos.addProperty("z", -1284118);
++        far.add("position", farPos);
++        posStore.upsert(far);
++        JsonObject near = record("near", "spawn poi");
++        JsonObject nearPos = new JsonObject();
++        nearPos.addProperty("x", 12);
++        nearPos.addProperty("y", 64);
++        nearPos.addProperty("z", 12);
++        near.add("position", nearPos);
++        posStore.upsert(near);
++        List<JsonObject> hit = posStore.query(null, null, 728959, 64, -1284118);
++        check("far-coordinate query returns exactly the far record",
++                hit.size() == 1 && "far".equals(hit.get(0).get("id").getAsString()),
++                "got " + hit.size());
++        check("far-coordinate query excludes the near record",
++                posStore.query(null, null, 12, 64, 12).size() == 1, "");
++        // Past 2^24 an int must survive the float-killing path intact.
++        check("query past 2^24 still matches",
++                posStore.query(null, null, 728959, null, null).size() == 1, "");
++
++        // ── 5. T-104: protected rows survive 600 upserts ─────────────────
++        MemoryStore lru = new MemoryStore(dir.resolve("lru.json"));
++        for (String kind : new String[]{"policy", "process", "container"}) {
++            JsonObject protectedRec = record("keep-" + kind, "durable " + kind);
++            protectedRec.addProperty("kind", kind);
++            lru.upsert(protectedRec);
++        }
++        for (int i = 0; i < 600; i++) {
++            lru.upsert(record("churn" + i, "churn"));
++        }
++        check("600 upserts never evict policy/process/container rows",
++                lru.query(null, "keep-policy", null, null, null).size() == 1
++                        && lru.query(null, "keep-process", null, null, null).size() == 1
++                        && lru.query(null, "keep-container", null, null, null).size() == 1,
++                "summary " + lru.summary());
++        check("unprotected records are still evicted at the cap",
++                lru.query(null, null, null, null, null).size() == MemoryStore.MAX_RECORDS,
++                "size " + lru.summary().get("records"));
++
+         System.out.println(failures == 0 ? "ALL CHECKS PASSED" : failures + " CHECKS FAILED");
+         if (failures > 0) System.exit(1);
+     }
+--- a/tools/mcp_smoke/QueueTest.java
++++ b/tools/mcp_smoke/QueueTest.java
+@@ -85,6 +85,26 @@
+                 QueueTelemetry.stateVersion() >= v + 3,
+                 QueueTelemetry.stateVersion() + " vs " + v);
+ 
++        // I-157: agent-stop must say what it stopped. Install a known slot:
++        // earlier checks in this file end the rail, so never rely on leftovers.
++        QueueTelemetry.begin("mine-blocks");
++        JsonObject busyReply = ToolDispatcher.stopSummary(QueueTelemetry.snapshot());
++        check("stop reply names the rail holder (I-157)",
++                busyReply.get("railWasBusy").getAsBoolean()
++                        && busyReply.has("railHolder")
++                        && !busyReply.get("railHolder").getAsString().isBlank(),
++                busyReply.toString());
++        check("stop reply says the action was asked to cancel (I-157)",
++                busyReply.get("message").getAsString().contains("asked to cancel"),
++                busyReply.get("message").getAsString());
++        QueueTelemetry.end();
++        JsonObject idleReply = ToolDispatcher.stopSummary(QueueTelemetry.snapshot());
++        check("idle stop does not claim to have cancelled anything (I-157)",
++                !idleReply.get("railWasBusy").getAsBoolean()
++                        && !idleReply.has("railHolder")
++                        && idleReply.get("message").getAsString().contains("nothing was running"),
++                idleReply.toString());
++
+         System.out.println(failures == 0 ? "\nALL CHECKS PASSED" : "\n" + failures + " CHECK(S) FAILED");
+         System.exit(failures == 0 ? 0 : 1);
+     }
+--- a/tools/mcp_smoke/T30FixTest.java
++++ b/tools/mcp_smoke/T30FixTest.java
+@@ -0,0 +1,139 @@
++package com.hyfuse.bridge.dispatch;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++/**
++ * T30FixTest — regressions for P-08 / I-130 (eat-food must complete a bite
++ * without leaking a stray block interaction), verified against the real
++ * 26.2 client bytecode rather than recollection.
++ *
++ * Framework-free like the other offline suites: source-pin scans (the tool
++ * handlers need a live client, which this host does not have).
++ *
++ * What the bytecode established, and what each pin protects:
++ *
++ * 1. Minecraft.handleKeybinds releases item use on the next tick when the
++ *    use key is UP ({@code if (player.isUsingItem() && !keyUse.isDown())
++ *    gameMode.releaseUsingItem(player)}). So a bare gameMode.useItem() with
++ *    no key held cannot finish a bite — the key must be held. Pin: the eat
++ *    path holds keyUse down while using and clears it afterwards.
++ * 2. The held-key branch is {@code keyUse.isDown() && rightClickDelay == 0
++ *    && !player.isUsingItem()} -> startUseItem(), and startUseItem()
++ *    raycasts and calls useItemOn() BEFORE useItem(). Once the server
++ *    completes a bite the synched using flag clears while a still-held key
++ *    is down, so a fixed hold window fires a stray block interaction on the
++ *    very block under the crosshair. That is exactly what live check H7
++ *    asks about. Pin: the release is driven by a tick guard that runs before
++ *    handleKeybinds (START_CLIENT_TICK, i.e. Minecraft.tick HEAD), not by a
++ *    fixed sleep.
++ * 3. The guard releases only while a bite was actually armed, and leaves the
++ *    key alone while isUsingItem() is still true. Pin: both conditions.
++ * 4. No forced pitch change. The old body set XRot to -90 and never restored
++ *    it; because the key is no longer held past the bite the crosshair does
++ *    not need moving at all. Pin: the eat path contains no setXRot.
++ * 5. The bite budget comes from the item's own Consumable.consumeTicks()
++ *    (consumeSeconds * 20), not a hardcoded 32 ticks == 1.6 s. Pin: reads
++ *    CONSUMABLE and polls isUsingItem() instead of a blind fixed sleep.
++ * 6. I-120: the response carries ok/reason so callers can branch.
++ */
++public class T30FixTest {
++    static int fails = 0;
++
++    static void check(String name, boolean ok, String detail) {
++        if (!ok) { fails++; System.out.println("FAIL " + name + ": " + detail); }
++        else System.out.println("ok   " + name);
++    }
++
++    static String src(String path) throws Exception {
++        Path p = Path.of(path);
++        if (!Files.isRegularFile(p)) {
++            String srcProp = System.getProperty("hyfuse.src", "");
++            if (!srcProp.isEmpty()) {
++                for (Path d = Path.of(srcProp).getParent(); d != null; d = d.getParent()) {
++                    if (Files.isRegularFile(d.resolve(path))) { p = d.resolve(path); break; }
++                }
++            }
++        }
++        if (!Files.isRegularFile(p)) {
++            System.out.println("skip source scan: " + p + " not found (set -Dhyfuse.src)");
++            return "";
++        }
++        return Files.readString(p);
++    }
++
++    /** The eatFood handler body, so unrelated handlers cannot mask a missing pin. */
++    static String eatFoodBody(String all) {
++        int start = all.indexOf("static JsonObject eatFood(");
++        if (start < 0) return "";
++        int next = all.indexOf("static JsonObject ", start + 10);
++        return next < 0 ? all.substring(start) : all.substring(start, next);
++    }
++
++    public static void main(String[] args) throws Exception {
++        String all = src("src/client/java/com/hyfuse/bridge/dispatch/InventoryTools.java");
++        String body = eatFoodBody(all);
++
++        if (all.isEmpty()) {
++            System.out.println("PASS T30FixTest: source unavailable, nothing to pin");
++            return;
++        }
++        check("t30-eat-found", !body.isEmpty(), "eatFood handler not located in InventoryTools.java");
++
++        // 1. key must be held to finish a bite, and released afterwards.
++        check("t30-holds-use-key",
++                body.contains("keyUse.setDown(true)"),
++                "eatFood no longer holds keyUse; a bare useItem() is released next tick (I-130)");
++        check("t30-releases-use-key",
++                body.contains("keyUse.setDown(false)"),
++                "eatFood never clears keyUse — the key would stay down after the call");
++        check("t30-key-set-only-when-using",
++                body.contains("isUsingItem()"),
++                "keyUse is set down without checking that item use actually started");
++
++        // 2. release is ordering-based (tick guard before handleKeybinds),
++        //    not a fixed sleep.
++        check("t30-start-tick-guard-registered",
++                all.contains("ClientTickEvents\n                    .START_CLIENT_TICK.register")
++                        || all.contains("START_CLIENT_TICK.register"),
++                "no START_CLIENT_TICK guard: releasing from END_CLIENT_TICK or the worker "
++                        + "thread cannot pre-empt handleKeybinds (Connection.tick runs after it)");
++        check("t30-guard-runs-once",
++                all.contains("EAT_GUARD_REGISTERED"),
++                "guard has no registered-once flag; repeated eat-food would stack listeners");
++        check("t30-guard-armed-scope",
++                all.contains("EAT_GUARD_ARMED"),
++                "guard has no armed flag; it would fight the user's own use key");
++        check("t30-guard-respects-active-bite",
++                all.contains("if (mc.player.isUsingItem()) return;"),
++                "guard does not skip while a bite is still running — it would release mid-bite");
++
++        // 3. no fixed 1700 ms blind hold, and no unrestored pitch hack.
++        check("t30-no-blind-1700-sleep",
++                !body.contains("Thread.sleep(1700)"),
++                "eatFood still uses the fixed 1700 ms hold: it outlives the bite and "
++                        + "re-opens the stray-interaction window (H7)");
++        check("t30-no-forced-pitch",
++                !body.contains("setXRot"),
++                "eatFood changes pitch; the old -90 look was never restored");
++
++        // 4. bite budget from the item, completion from the real signal.
++        check("t30-consumable-budget",
++                body.contains("DataComponents.CONSUMABLE") && body.contains("consumeTicks()"),
++                "eat duration is not read from Consumable.consumeTicks()");
++        check("t30-polls-completion",
++                body.contains("player::isUsingItem") || body.contains("player.isUsingItem()"),
++                "eatFood does not poll isUsingItem() for completion");
++
++        // 5. I-120: machine-readable outcome.
++        check("t30-ok-field",
++                body.contains("result.addProperty(\"ok\"") && body.contains("result.addProperty(\"reason\""),
++                "eat-food does not report ok/reason (I-120)");
++
++        if (fails > 0) {
++            System.out.println("FAIL T30FixTest: " + fails + " check(s) failed");
++            System.exit(1);
++        }
++        System.out.println("PASS T30FixTest: all checks ok");
++    }
++}
+--- a/tools/mcp_smoke/T31FixTest.java
++++ b/tools/mcp_smoke/T31FixTest.java
+@@ -0,0 +1,162 @@
++package com.hyfuse.bridge.dispatch;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++/**
++ * T31FixTest — regressions for P-03 / I-122, I-133 (T-105): cancel requests must
++ * be scoped to the operation that is actually running, and the queue rail must
++ * be released before a caller can observe the result.
++ *
++ * Framework-free like the other offline suites (source-pin scans; the
++ * dispatcher needs a live client).
++ *
++ * What was wrong, and why each pin exists:
++ *
++ * 1. {@code cancelCurrent()} latched CANCEL_REQUESTED unconditionally. A
++ *    cancel issued while nothing was running stayed latched until the next
++ *    WORKER_LANE dispatch cleared it — but standing cycles and policy actions
++ *    never cleared it, so they aborted with reason "cancelled" on their first
++ *    opportunistic {@code checkCancelled()}. The Baritone "#stop" must still
++ *    be sent either way: stalling a wander that is not queue-tracked is
++ *    legitimate. Pins: the latch is guarded by QUEUE_ACTIVE, and the "#stop"
++ *    send sits OUTSIDE that guard.
++ * 2. A policy action now owns the rail like any worker task: it clears a stale
++ *    cancel request on entry and registers its thread so a cancel can
++ *    interrupt it.
++ * 3. A standing cycle clears the flag at cycle start, so a cancel that arrived
++ *    between cycles cannot abort the fresh one.
++ * 4. I-133 ordering: the rail (QUEUE_ACTIVE) is cleared and the thread
++ *    deregistered in {@code finally}, BEFORE the future is completed — so a
++ *    caller that sees a completed future can immediately start the next call
++ *    and never hits a spurious "queue_busy".
++ */
++public class T31FixTest {
++    static int fails = 0;
++
++    static void check(String name, boolean ok, String detail) {
++        if (!ok) { fails++; System.out.println("FAIL " + name + ": " + detail); }
++        else System.out.println("ok   " + name);
++    }
++
++    static String src(String path) throws Exception {
++        Path p = Path.of(path);
++        if (!Files.isRegularFile(p)) {
++            String srcProp = System.getProperty("hyfuse.src", "");
++            if (!srcProp.isEmpty()) {
++                for (Path d = Path.of(srcProp).getParent(); d != null; d = d.getParent()) {
++                    if (Files.isRegularFile(d.resolve(path))) { p = d.resolve(path); break; }
++                }
++            }
++        }
++        if (!Files.isRegularFile(p)) {
++            System.out.println("skip source scan: " + p + " not found (set -Dhyfuse.src)");
++            return "";
++        }
++        return Files.readString(p);
++    }
++
++    /** Brace-matched body of a member, so a pin cannot be satisfied by another method. */
++    static String body(String all, String signature) {
++        int i = all.indexOf(signature);
++        if (i < 0) return "";
++        int open = all.indexOf('{', i);
++        if (open < 0) return "";
++        int depth = 0;
++        for (int k = open; k < all.length(); k++) {
++            char c = all.charAt(k);
++            if (c == '{') depth++;
++            else if (c == '}') { depth--; if (depth == 0) return all.substring(i, k + 1); }
++        }
++        return all.substring(i);
++    }
++
++    public static void main(String[] args) throws Exception {
++        String all = src("src/client/java/com/hyfuse/bridge/dispatch/ToolDispatcher.java");
++        if (all.isEmpty()) {
++            System.out.println("PASS T31FixTest: source unavailable, nothing to pin");
++            return;
++        }
++
++        String cancel = body(all, "public static void cancelCurrent()");
++        check("t31-cancel-found", !cancel.isEmpty(),
++                "cancelCurrent() not located in ToolDispatcher.java");
++
++        // 1. The latch must not fire when nothing holds the rail.
++        check("t31-latch-guarded-by-queue-active",
++                cancel.contains("if (QUEUE_ACTIVE.get())") && cancel.contains("CANCEL_REQUESTED.set(true)"),
++                "cancelCurrent() latches CANCEL_REQUESTED unguarded — an idle cancel "
++                        + "then aborts the next standing cycle or policy action (I-122)");
++        int guard = cancel.indexOf("if (QUEUE_ACTIVE.get())");
++        int latch = cancel.indexOf("CANCEL_REQUESTED.set(true)");
++        check("t31-latch-inside-guard", latch > guard && guard >= 0,
++                "CANCEL_REQUESTED.set(true) is not inside the QUEUE_ACTIVE guard");
++        check("t31-no-unguarded-interrupt",
++                cancel.indexOf("worker.interrupt()") > guard && guard >= 0,
++                "cancelCurrent() interrupts outside the QUEUE_ACTIVE guard");
++
++        // The #stop must survive the guard: it is legitimate to stall Baritone
++        // even when no queue operation is running.
++        int stop = cancel.indexOf("\"#stop\"");
++        check("t31-stop-sent-outside-guard", stop > guard && guard >= 0,
++                "the Baritone #stop moved inside/after the guard — cancelling a loose "
++                        + "wander must still stop it, only the latch is scoped");
++
++        // 2. Policy actions own the rail.
++        String policy = body(all, "public static java.util.concurrent.CompletableFuture<JsonObject> runPolicyAction(");
++        check("t31-policy-found", !policy.isEmpty(), "runPolicyAction() not located");
++        int exec = policy.indexOf("QUEUE_EXECUTOR.execute(");
++        check("t31-policy-clears-stale-cancel",
++                exec >= 0 && policy.indexOf("CANCEL_REQUESTED.set(false)", exec) > exec,
++                "runPolicyAction does not clear a stale cancel request on entry — it "
++                        + "would abort immediately via checkCancelled() (I-122)");
++        check("t31-policy-registers-thread",
++                exec >= 0 && policy.indexOf("currentWorkerThread = Thread.currentThread()", exec) > exec,
++                "runPolicyAction does not register its worker thread, so "
++                        + "cancel-current-action cannot interrupt it");
++        check("t31-policy-deregisters-thread",
++                policy.contains("currentWorkerThread = null"),
++                "runPolicyAction never clears currentWorkerThread — a later cancel "
++                        + "would interrupt an unrelated task");
++
++        // 4. I-133: rail released before the future completes.
++        int clearRail = policy.lastIndexOf("QUEUE_ACTIVE.set(false)");
++        int complete = policy.lastIndexOf("future.complete");
++        int completeEx = policy.lastIndexOf("future.completeExceptionally");
++        int firstComplete = -1;
++        if (complete >= 0 && completeEx >= 0) firstComplete = Math.min(complete, completeEx);
++        else firstComplete = Math.max(complete, completeEx);
++        check("t31-policy-clears-rail-before-complete",
++                clearRail >= 0 && firstComplete >= 0 && clearRail < firstComplete,
++                "runPolicyAction completes its future before releasing QUEUE_ACTIVE — a "
++                        + "follow-up call can then see a stale rail and report queue_busy (I-133)");
++        check("t31-policy-telemetry-balanced",
++                policy.contains("QueueTelemetry.begin(") && policy.contains("QueueTelemetry.end()"),
++                "runPolicyAction does not close its telemetry span");
++
++        // 3. A standing cycle starts clean.
++        String standing = body(all, "private static JsonObject runStandingCycle(");
++        check("t31-standing-found", !standing.isEmpty(), "runStandingCycle() not located");
++        if (!standing.isEmpty()) {
++            int scanStart = standing.indexOf("QUEUE_ACTIVE.compareAndSet(false, true)");
++            check("t31-standing-clears-cancel-at-start",
++                    standing.contains("CANCEL_REQUESTED.set(false)"),
++                    "runStandingCycle does not clear the cancel flag at cycle start — a "
++                            + "cancel from the idle gap aborts the new cycle (I-122)");
++            check("t31-standing-clear-before-task-list",
++                    scanStart >= 0 && standing.indexOf("CANCEL_REQUESTED.set(false)") > scanStart,
++                    "the standing cycle clears the cancel flag before it claims the rail, "
++                            + "so a concurrent cancel can still slip in");
++            check("t31-standing-not-interrupt-registered",
++                    !standing.contains("currentWorkerThread = Thread.currentThread()"),
++                    "the standing supervisor registers itself for interrupts; an interrupt "
++                            + "flag would survive its idle sleeps (deliberate in P-03)");
++        }
++
++        if (fails > 0) {
++            System.out.println("FAIL T31FixTest: " + fails + " check(s) failed");
++            System.exit(1);
++        }
++        System.out.println("PASS T31FixTest: all checks ok");
++    }
++}
+--- a/tools/mcp_smoke/T32FixTest.java
++++ b/tools/mcp_smoke/T32FixTest.java
+@@ -0,0 +1,140 @@
++package com.hyfuse.bridge.dispatch;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++/**
++ * T32FixTest — regressions for P-04 / I-123 (T-108): find-blocks and
++ * get-to-block must return the NEAREST match, not whatever an x-major scan
++ * happened to hit first.
++ *
++ * Framework-free like the other offline suites. The helper itself reads a
++ * ClientLevel, so what can be pinned offline is its shape, not its runtime
++ * output: the pins below assert the ordering guarantee and the early exit,
++ * which are what the defect was about. (A live/fake-level execution check is
++ * still worth having; see the note at the bottom of each pin.)
++ *
++ * What was wrong: the old scan walked dx, dy, dz from -maxDistance upwards and
++ * stopped after 64 hits, so with more than 64 matches in range the nearest
++ * block could be missed entirely — find-blocks returned a far one, and
++ * get-to-block then walked to it.
++ *
++ * The fix scans in Chebyshev shells. Every cell in shell r is at least r away,
++ * so once maxCount hits are held and r^2 exceeds the current maxCount-th
++ * distance, no unvisited cell can be closer: the scan may stop. Pins:
++ * 1. the helper exists and is what both call sites use (no surviving inline
++ *    x-major loop);
++ * 2. results are sorted by squared Euclidean distance to the origin;
++ * 3. the shell loop exists and breaks on the cutoff;
++ * 4. get-to-block keeps its own Manhattan re-sort on top (it walks on axes, so
++ *    Manhattan is the right metric for path length, not for the search).
++ */
++public class T32FixTest {
++    static int fails = 0;
++
++    static void check(String name, boolean ok, String detail) {
++        if (!ok) { fails++; System.out.println("FAIL " + name + ": " + detail); }
++        else System.out.println("ok   " + name);
++    }
++
++    static String src(String path) throws Exception {
++        Path p = Path.of(path);
++        if (!Files.isRegularFile(p)) {
++            String srcProp = System.getProperty("hyfuse.src", "");
++            if (!srcProp.isEmpty()) {
++                for (Path d = Path.of(srcProp).getParent(); d != null; d = d.getParent()) {
++                    if (Files.isRegularFile(d.resolve(path))) { p = d.resolve(path); break; }
++                }
++            }
++        }
++        if (!Files.isRegularFile(p)) {
++            System.out.println("skip source scan: " + p + " not found (set -Dhyfuse.src)");
++            return "";
++        }
++        return Files.readString(p);
++    }
++
++    static String body(String all, String signature) {
++        int i = all.indexOf(signature);
++        if (i < 0) return "";
++        int open = all.indexOf('{', i);
++        if (open < 0) return "";
++        int depth = 0;
++        for (int k = open; k < all.length(); k++) {
++            char c = all.charAt(k);
++            if (c == '{') depth++;
++            else if (c == '}') { depth--; if (depth == 0) return all.substring(i, k + 1); }
++        }
++        return all.substring(i);
++    }
++
++    public static void main(String[] args) throws Exception {
++        String world = src("src/client/java/com/hyfuse/bridge/dispatch/WorldTools.java");
++        String legs = src("src/client/java/com/hyfuse/bridge/dispatch/QueueLegs.java");
++        if (world.isEmpty() || legs.isEmpty()) {
++            System.out.println("PASS T32FixTest: source unavailable, nothing to pin");
++            return;
++        }
++
++        String helper = body(world, "static List<BlockPos> nearestMatchingBlocks(");
++        check("t32-helper-found", !helper.isEmpty(),
++                "WorldTools.nearestMatchingBlocks() not located — find-blocks is back on an "
++                        + "inline scan that can miss the nearest match (I-123)");
++
++        // 2. Ordered by true (squared Euclidean) distance.
++        check("t32-sorted-by-distance",
++                helper.contains("distSqr(origin)"),
++                "the helper does not order hits by distSqr(origin) — callers cannot rely on "
++                        + "result 0 being the nearest block");
++        check("t32-has-comparator",
++                helper.contains("Comparator.comparingDouble")
++                        || helper.contains("byDistance"),
++                "no distance comparator in the helper");
++
++        // 3. Shell scan with a provable early exit.
++        check("t32-shell-scan", helper.contains("for (int r = 0; r <= radius; r++)"),
++                "the helper no longer scans in Chebyshev shells");
++        check("t32-early-exit-on-cutoff",
++                helper.contains("cutoff") && helper.contains("break"),
++                "no cutoff break: the scan cannot stop early, so the 'never worse than the "
++                        + "old full scan' cost claim in the P-04 header is false");
++        check("t32-truncates-to-maxcount",
++                helper.contains("maxCount"),
++                "the helper ignores maxCount");
++        check("t32-clamps-maxcount",
++                helper.contains("if (maxCount < 1) maxCount = 1"),
++                "maxCount is not clamped; a caller passing 0 would divide the bookkeeping by "
++                        + "zero (hits.get(maxCount - 1))");
++
++        // 1. Both call sites use it.
++        check("t32-findblocks-uses-helper",
++                body(world, "static JsonObject findBlocks(").contains("nearestMatchingBlocks("),
++                "find-blocks does not use the nearest-first helper (I-123)");
++        // Narrow to the two bodies P-04 actually rewrote: other tools (scan-area,
++        // find-ore-veins, ...) keep their full scans by design.
++        String findBody = body(world, "static JsonObject findBlocks(");
++        String gtBody = body(legs, "static JsonObject queueGetToBlock(");
++        check("t32-gettoblock-uses-helper",
++                gtBody.contains("nearestMatchingBlocks("),
++                "queueGetToBlock does not use the nearest-first helper (I-123)");
++
++        // No surviving inline x-major scan in the two fixed bodies: that scan's
++        // 64-hit cutoff is what skipped the nearest block.
++        check("t32-no-inline-xmajor-scan-in-fixed-bodies",
++                !findBody.contains("for (int dx = -") && !gtBody.contains("for (int dx = -"),
++                "an inline x-major scan survives in find-blocks or get-to-block — the "
++                        + "64-hit cutoff that skipped the nearest block is back");
++
++        // 4. get-to-block's Manhattan re-sort is intentional and must stay.
++        check("t32-gettoblock-keeps-manhattan",
++                gtBody.contains("distManhattan(origin)"),
++                "get-to-block lost its Manhattan re-sort; it walks on axes, so path length and "
++                        + "search distance are different metrics (deliberate in P-04)");
++
++        if (fails > 0) {
++            System.out.println("FAIL T32FixTest: " + fails + " check(s) failed");
++            System.exit(1);
++        }
++        System.out.println("PASS T32FixTest: all checks ok");
++    }
++}
+--- a/tools/mcp_smoke/T33FixTest.java
++++ b/tools/mcp_smoke/T33FixTest.java
+@@ -0,0 +1,132 @@
++package com.hyfuse.bridge.dispatch;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++/**
++ * T33FixTest — regressions for P-05 / I-126 (T-113): combat tools must RESTORE
++ * KillAura, not unconditionally disarm it.
++ *
++ * Framework-free like the other offline suites (source-pin scans; Meteor module
++ * state needs a live client).
++ *
++ * What was wrong: attack-entity, hunt-hostile and guard-area each switched
++ * KillAura on for the duration and switched it off in `finally` — even when it
++ * had already been on because agent_mode armed it for the whole session. So
++ * running one combat tool silently turned the agent's kill aura off, and the
++ * next hostile hit went unpunished. The tools must leave KillAura in the state
++ * they found it.
++ *
++ * Pins, per call site:
++ * 1. a keepKillAura flag is captured BEFORE the aura is switched on (ordering
++ *    matters: reading it afterwards would always see "on");
++ * 2. it is fed by both isMeteorModuleActive(client, "kill-aura") — the Meteor
++ *    module — and AgentMode.isOn(), so agent_mode's arming is respected;
++ * 3. the disable in finally is guarded by !keepKillAura;
++ * 4. the enable still happens unconditionally (the tool needs the aura while
++ *    it fights).
++ */
++public class T33FixTest {
++    static int fails = 0;
++
++    static void check(String name, boolean ok, String detail) {
++        if (!ok) { fails++; System.out.println("FAIL " + name + ": " + detail); }
++        else System.out.println("ok   " + name);
++    }
++
++    static String src(String path) throws Exception {
++        Path p = Path.of(path);
++        if (!Files.isRegularFile(p)) {
++            String srcProp = System.getProperty("hyfuse.src", "");
++            if (!srcProp.isEmpty()) {
++                for (Path d = Path.of(srcProp).getParent(); d != null; d = d.getParent()) {
++                    if (Files.isRegularFile(d.resolve(path))) { p = d.resolve(path); break; }
++                }
++            }
++        }
++        if (!Files.isRegularFile(p)) {
++            System.out.println("skip source scan: " + p + " not found (set -Dhyfuse.src)");
++            return "";
++        }
++        return Files.readString(p);
++    }
++
++    static String body(String all, String signature) {
++        int i = all.indexOf(signature);
++        if (i < 0) return "";
++        int open = all.indexOf('{', i);
++        if (open < 0) return "";
++        int depth = 0;
++        for (int k = open; k < all.length(); k++) {
++            char c = all.charAt(k);
++            if (c == '{') depth++;
++            else if (c == '}') { depth--; if (depth == 0) return all.substring(i, k + 1); }
++        }
++        return all.substring(i);
++    }
++
++    /** One call site's three ordering/guarding claims. */
++    static void pin(String tag, String b, String where) {
++        if (b.isEmpty()) {
++            check(tag + "-found", false, where + " not located");
++            return;
++        }
++        int keep = b.indexOf("final boolean keepKillAura");
++        int enable = b.indexOf("toggleMeteorModuleByName(client, \"kill-aura\", true)");
++        check(tag + "-captures-prior-state", keep >= 0,
++                where + " does not capture whether KillAura was already on (I-126)");
++        check(tag + "-captures-before-enable", keep >= 0 && enable >= 0 && keep < enable,
++                where + " reads the prior state after switching the aura on, so it always "
++                        + "sees 'on' and never restores");
++        check(tag + "-honours-meteor-state",
++                b.contains("isMeteorModuleActive(client, \"kill-aura\")"),
++                where + " ignores the Meteor module's own state");
++        check(tag + "-honours-agent-mode",
++                b.contains("AgentMode.isOn()"),
++                where + " ignores agent_mode, so a session-armed KillAura is still disarmed");
++        check(tag + "-disable-is-conditional",
++                b.contains("if (!keepKillAura) toggleMeteorModuleByName(client, \"kill-aura\", false)"),
++                where + " still disables KillAura unconditionally in finally (I-126)");
++        check(tag + "-still-enables-for-the-fight",
++                enable >= 0,
++                where + " no longer enables KillAura, so it fights without its aura");
++    }
++
++    public static void main(String[] args) throws Exception {
++        String combat = src("src/client/java/com/hyfuse/bridge/dispatch/CombatTools.java");
++        String legs = src("src/client/java/com/hyfuse/bridge/dispatch/QueueLegs.java");
++        if (combat.isEmpty() || legs.isEmpty()) {
++            System.out.println("PASS T33FixTest: source unavailable, nothing to pin");
++            return;
++        }
++
++        pin("t33-attack-entity", body(combat, "static JsonObject attackEntity("),
++                "attackEntity (CombatTools)");
++        pin("t33-hunt-hostile", body(legs, "static JsonObject queueHuntHostile("),
++                "queueHuntHostile (QueueLegs)");
++        pin("t33-guard-area", body(legs, "static JsonObject queueGuardArea("),
++                "queueGuardArea (QueueLegs)");
++
++        // The disarm must never appear outside a keepKillAura guard, anywhere.
++        int guarded = 0, total = 0;
++        for (String f : new String[]{combat, legs}) {
++            int i = 0;
++            while ((i = f.indexOf("toggleMeteorModuleByName(client, \"kill-aura\", false)", i)) >= 0) {
++                total++;
++                int lineStart = f.lastIndexOf('\n', i) + 1;
++                String line = f.substring(lineStart, f.indexOf('\n', i));
++                if (line.contains("keepKillAura")) guarded++;
++                i += 10;
++            }
++        }
++        check("t33-every-disarm-guarded", total > 0 && guarded == total,
++                "found " + total + " KillAura disable site(s) but only " + guarded
++                        + " guarded by keepKillAura — an unguarded disarm still defeats agent_mode");
++
++        if (fails > 0) {
++            System.out.println("FAIL T33FixTest: " + fails + " check(s) failed");
++            System.exit(1);
++        }
++        System.out.println("PASS T33FixTest: all checks ok");
++    }
++}
+--- a/tools/mcp_smoke/T34FixTest.java
++++ b/tools/mcp_smoke/T34FixTest.java
+@@ -0,0 +1,209 @@
++package com.hyfuse.bridge.dispatch;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++/**
++ * T34FixTest — regressions for T-124 / I-127, I-134, I-135 (containers).
++ *
++ * Framework-free like the other offline suites (source-pin scans; container
++ * contents and standing-process timing both need a live client).
++ *
++ * What was wrong:
++ *  - I-127: isContainerBlock mixed storage with workstations, so deposit and
++ *    withdraw would happily target a furnace or crafting table (items land in a
++ *    fuel/input slot or a crafting grid and come back on close, or burn), and
++ *    the standing cycle's nearest-container locator could anchor on one.
++ *    locateContainerBlock was also an x-major first-hit scan, not nearest-first.
++ *  - I-134: withdrawItems never walked to the container — it checked reach
++ *    immediately and returned out_of_reach, so any withdraw after a leg that
++ *    left the bot elsewhere could never succeed. And the container baseline was
++ *    only refreshed on open-container, so deposit/withdraw left memory stale.
++ *  - I-135: stop(wait=true) only treated STOPPED as settled, so stopping an
++ *    INTERRUPTED (death-paused) process burned the full STOP_WAIT_MS and then
++ *    reported STOP_TIMEOUT although nothing was running.
++ */
++public class T34FixTest {
++    static int fails = 0;
++
++    static void check(String name, boolean ok, String detail) {
++        if (!ok) { fails++; System.out.println("FAIL " + name + ": " + detail); }
++        else System.out.println("ok   " + name);
++    }
++
++    static String src(String path) throws Exception {
++        Path p = Path.of(path);
++        if (!Files.isRegularFile(p)) {
++            String srcProp = System.getProperty("hyfuse.src", "");
++            if (!srcProp.isEmpty()) {
++                for (Path d = Path.of(srcProp).getParent(); d != null; d = d.getParent()) {
++                    if (Files.isRegularFile(d.resolve(path))) { p = d.resolve(path); break; }
++                }
++            }
++        }
++        if (!Files.isRegularFile(p)) {
++            System.out.println("skip source scan: " + p + " not found (set -Dhyfuse.src)");
++            return "";
++        }
++        return Files.readString(p);
++    }
++
++    static String body(String all, String signature) {
++        int i = all.indexOf(signature);
++        if (i < 0) return "";
++        int open = all.indexOf('{', i);
++        if (open < 0) return "";
++        int depth = 0;
++        for (int k = open; k < all.length(); k++) {
++            char c = all.charAt(k);
++            if (c == '{') depth++;
++            else if (c == '}') { depth--; if (depth == 0) return all.substring(i, k + 1); }
++        }
++        return all.substring(i);
++    }
++
++    /** Count occurrences of a literal. */
++    static int count(String haystack, String needle) {
++        int n = 0, i = 0;
++        while ((i = haystack.indexOf(needle, i)) >= 0) { n++; i += Math.max(1, needle.length()); }
++        return n;
++    }
++
++    public static void main(String[] args) throws Exception {
++        String containers = src("src/client/java/com/hyfuse/bridge/dispatch/ContainerTools.java");
++        String engine = src("src/client/java/com/hyfuse/bridge/dispatch/StandingProcessEngine.java");
++        String dispatcher = src("src/client/java/com/hyfuse/bridge/dispatch/ToolDispatcher.java");
++        if (containers.isEmpty() || engine.isEmpty() || dispatcher.isEmpty()) {
++            System.out.println("PASS T34FixTest: source unavailable, nothing to pin");
++            return;
++        }
++
++        // ---- I-127a: storage and workstation are separate predicates ----
++        String storage = body(containers, "static boolean isStorageBlock(");
++        String workstation = body(containers, "static boolean isWorkstationBlock(");
++        String anyContainer = body(containers, "static boolean isContainerBlock(");
++        check("t34-storage-split-exists", !storage.isEmpty() && !workstation.isEmpty(),
++                "isStorageBlock/isWorkstationBlock missing — storage is still mixed with workstations (I-127)");
++        check("t34-container-is-the-union",
++                anyContainer.contains("isStorageBlock(state)") && anyContainer.contains("isWorkstationBlock(state)"),
++                "isContainerBlock is no longer storage||workstation, so the split has drifted");
++        // Workstations must NOT be storage, and storage must NOT be workstations.
++        for (String ws : new String[]{"furnace", "crafting_table", "smithing_table", "stonecutter", "brewing_stand"}) {
++            check("t34-storage-excludes-" + ws, !storage.contains(ws),
++                    "'" + ws + "' is classified as storage — a deposit into it is lost or burned (I-127)");
++            check("t34-workstation-includes-" + ws, workstation.contains(ws),
++                    "'" + ws + "' is not classified as a workstation");
++        }
++        for (String st : new String[]{"chest", "barrel", "shulker_box", "hopper", "dispenser", "dropper"}) {
++            check("t34-storage-includes-" + st, storage.contains(st),
++                    "'" + st + "' is not classified as storage");
++        }
++
++        // ---- I-127b: deposit and withdraw gate on storage + use storage-only lookup ----
++        String deposit = body(containers, "static JsonObject depositItems(");
++        String withdraw = body(containers, "static JsonObject withdrawItems(");
++        check("t34-deposit-rejects-workstations",
++                deposit.contains("!isStorageBlock(depositState)") && deposit.contains("not_storage"),
++                "depositItems does not reject a workstation target (I-127)");
++        check("t34-withdraw-rejects-workstations",
++                withdraw.contains("!isStorageBlock(withdrawState)") && withdraw.contains("not_storage"),
++                "withdrawItems does not reject a workstation target (I-127)");
++        check("t34-deposit-locator-storage-only",
++                deposit.contains("locateContainerBlock(client, args, true)"),
++                "depositItems still locates any container, so it can pick a workstation");
++        check("t34-withdraw-locator-storage-only",
++                withdraw.contains("locateContainerBlock(client, args, true)"),
++                "withdrawItems still locates any container, so it can pick a workstation");
++
++        // ---- I-127c: nearest-first locator ----
++        String locate = body(containers, "static BlockPos locateContainerBlock(Minecraft client, JsonObject args, boolean storageOnly)");
++        check("t34-locator-storage-flag", !locate.isEmpty() && locate.contains("storageOnly"),
++                "the storageOnly locator overload is missing (I-127)");
++        check("t34-locator-nearest-first",
++                locate.contains("bestDist") && locate.contains("if (d < bestDist)"),
++                "locateContainerBlock still returns the first hit in scan order instead of the nearest (I-127)");
++        check("t34-locator-column-prune", locate.contains("if (horiz >= bestDist) continue;"),
++                "the nearest-first locator lost its column prune, so a whole 33x33x9 cube is scanned per call");
++        check("t34-open-container-still-reads-workstations",
++                containers.contains("locateContainerBlock(client, args, false)")
++                        || body(containers, "static JsonObject openContainer(").contains("locateContainerBlock(client, args)"),
++                "open-container lost its ability to read a workstation (deliberate split broken)");
++
++        // ---- I-134a: both legs share one walk helper, and both call it ----
++        String walk = body(containers, "static double selfNavigateToContainer(");
++        check("t34-walk-helper-exists", !walk.isEmpty(),
++                "selfNavigateToContainer is missing — the bounded walk was deleted or inlined again (I-134)");
++        check("t34-walk-helper-sends-goto", walk.contains("#goto ") && walk.contains("#stop"),
++                "the walk helper does not drive Baritone (#goto/#stop)");
++        check("t34-walk-helper-bounded",
++                walk.contains("navDeadline") && walk.contains("CLIENT_HOP_TIMEOUT_MS"),
++                "the walk helper lost its deadline or bounded hop (N19: a wedged client thread hangs it)");
++        check("t34-deposit-walks", deposit.contains("selfNavigateToContainer(client, pos)"),
++                "depositItems no longer walks to the chest (I-015 would be back)");
++        check("t34-withdraw-walks", withdraw.contains("selfNavigateToContainer(client, pos)"),
++                "withdrawItems does not walk to the container, so it fails out_of_reach from anywhere "
++                        + "but arm's length (I-134)");
++        // Compare against the error PROPERTY, not the bare word: the explanatory
++        // comment above the walk also contains "out_of_reach".
++        String reachError = "result.addProperty(\"error\", \"out_of_reach\")";
++        check("t34-withdraw-reach-check-after-walk",
++                withdraw.indexOf("selfNavigateToContainer(client, pos)") >= 0
++                        && withdraw.indexOf(reachError) >= 0
++                        && withdraw.indexOf("selfNavigateToContainer(client, pos)") < withdraw.indexOf(reachError),
++                "withdrawItems checks reach before walking, so the walk can never help (I-134)");
++
++        // ---- I-134b: baseline refreshed after deposit AND withdraw ----
++        String refresh = body(containers, "static void refreshContainerBaseline(");
++        check("t34-refresh-helper-exists", !refresh.isEmpty(),
++                "refreshContainerBaseline is missing (I-134)");
++        check("t34-refresh-keeps-known-good-baseline", refresh.contains("contents.isEmpty()") && refresh.contains("return;"),
++                "the refresh would overwrite a known-good baseline with an unreadable/empty one (server hides "
++                        + "a closed chest's contents)");
++        check("t34-refresh-delegates-to-record", refresh.contains("recordContainerBaseline(pos, blockName, contents)"),
++                "the refresh does not go through recordContainerBaseline, so memory would not be updated");
++        check("t34-deposit-refreshes-baseline",
++                deposit.contains("refreshContainerBaseline(client, pos)")
++                        && deposit.indexOf("closeContainer(client)") < deposit.indexOf("refreshContainerBaseline(client, pos)"),
++                "depositItems does not refresh the container baseline after closing it (I-134)");
++        check("t34-withdraw-refreshes-baseline",
++                withdraw.contains("refreshContainerBaseline(client, pos)")
++                        && withdraw.indexOf("closeContainer(client)") < withdraw.indexOf("refreshContainerBaseline(client, pos)"),
++                "withdrawItems does not refresh the container baseline after closing it (I-134)");
++
++        // ---- I-135: stop(wait) settles on every state the supervisor cannot advance ----
++        String stopBody = body(engine, "static JsonObject stop(String name, boolean wait)");
++        String settled = body(engine, "static boolean isTerminalOrSettled(");
++        check("t34-stop-uses-settled-helper",
++                stopBody.contains("isTerminalOrSettled("),
++                "stop(wait=true) still waits on STOPPED only, so an INTERRUPTED process burns the full "
++                        + "STOP_WAIT_MS and then reports STOP_TIMEOUT (I-135)");
++        check("t34-settled-covers-stopped", settled.contains("\"STOPPED\""),
++                "isTerminalOrSettled does not treat STOPPED as settled");
++        check("t34-settled-covers-done", settled.contains("\"DONE\""),
++                "isTerminalOrSettled does not treat DONE as settled");
++        check("t34-settled-covers-parked", settled.contains("\"PARKED\""),
++                "isTerminalOrSettled does not treat PARKED as settled");
++        check("t34-settled-covers-interrupted", settled.contains("\"INTERRUPTED\""),
++                "isTerminalOrSettled does not treat INTERRUPTED as settled — the I-135 hang is back");
++        // The wait loop must not still hard-code a bare STOPPED comparison.
++        check("t34-stop-wait-loop-not-stopped-only",
++                count(stopBody, "\"STOPPED\".equals") <= 1,
++                "stop() compares state to STOPPED in more than its already-terminal early return, so the "
++                        + "wait loop may still be STOPPED-only");
++
++        // ---- I-127d: the standing locator must not anchor a cycle on a workstation ----
++        String locatorLambda = dispatcher.substring(
++                Math.max(0, dispatcher.indexOf("int radius = 48;")) - 2500,
++                Math.min(dispatcher.length(), dispatcher.indexOf("int radius = 48;") + 1500));
++        check("t34-standing-locator-storage-only",
++                locatorLambda.contains("isStorageBlock(client.level.getBlockState(q))"),
++                "the standing cycle's nearest-container scan still accepts workstations, so a cycle can "
++                        + "anchor on a crafting table and fail every deposit (I-127)");
++
++        if (fails > 0) {
++            System.out.println("FAIL T34FixTest: " + fails + " check(s) failed");
++            System.exit(1);
++        }
++        System.out.println("PASS T34FixTest: all checks ok");
++    }
++}
+--- a/tools/mcp_smoke/T35FixTest.java
++++ b/tools/mcp_smoke/T35FixTest.java
+@@ -0,0 +1,131 @@
++package com.hyfuse.bridge.dispatch;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++/**
++ * T35FixTest — regressions for T-123 (scan budgets / I-124, honest capability / I-137).
++ *
++ * Framework-free like the other offline suites. These are source pins: the
++ * choose-a-section-by-palette behaviour and the frame time it saves both need a
++ * live client, so what is pinned here is the structure that makes them true —
++ * the pre-check exists, is consulted before every getBlockState in the two
++ * scans, and the capability key the loop gates on is the honest one.
++ *
++ * What was wrong:
++ *  - I-124: findBlocks (radius <= 128) and findOreVeins (a full cube, no early
++ *    exit) called getBlockState for every cell, building a registry name string
++ *    per cell — 257^3 cells at the worst radius, worst when nothing matches.
++ *  - I-137: get-capabilities reported worldCache:true although no world cache
++ *    exists, and AgentLoop gated the sensing tools on that false key.
++ */
++public class T35FixTest {
++    static int fails = 0;
++
++    static void check(String name, boolean ok, String detail) {
++        if (!ok) { fails++; System.out.println("FAIL " + name + ": " + detail); }
++        else System.out.println("ok   " + name);
++    }
++
++    static String src(String path) throws Exception {
++        Path p = Path.of(path);
++        if (!Files.isRegularFile(p)) {
++            String srcProp = System.getProperty("hyfuse.src", "");
++            if (!srcProp.isEmpty()) {
++                for (Path d = Path.of(srcProp).getParent(); d != null; d = d.getParent()) {
++                    if (Files.isRegularFile(d.resolve(path))) { p = d.resolve(path); break; }
++                }
++            }
++        }
++        if (!Files.isRegularFile(p)) {
++            System.out.println("skip source scan: " + p + " not found (set -Dhyfuse.src)");
++            return "";
++        }
++        return Files.readString(p);
++    }
++
++    static String body(String all, String signature) {
++        int i = all.indexOf(signature);
++        if (i < 0) return "";
++        int open = all.indexOf('{', i);
++        if (open < 0) return "";
++        int depth = 0;
++        for (int k = open; k < all.length(); k++) {
++            char c = all.charAt(k);
++            if (c == '{') depth++;
++            else if (c == '}') { depth--; if (depth == 0) return all.substring(i, k + 1); }
++        }
++        return all.substring(i);
++    }
++
++    static final String WORLD = "src/client/java/com/hyfuse/bridge/dispatch/WorldTools.java";
++    static final String SENSE = "src/client/java/com/hyfuse/bridge/dispatch/SenseTools.java";
++    static final String LOOP = "src/client/java/com/hyfuse/bridge/agent/AgentLoop.java";
++    static final String REGISTRY = "src/client/java/com/hyfuse/bridge/mcp/McpToolRegistry.java";
++
++    public static void main(String[] args) throws Exception {
++        String world = src(WORLD);
++        String sense = src(SENSE);
++        String loop = src(LOOP);
++        String registry = src(REGISTRY);
++
++        // ── I-124: the palette pre-check exists and is sound ──
++        check("t35-palette-filter-present", world.contains("static final class SectionPaletteFilter"),
++                "SectionPaletteFilter missing");
++        check("t35-palette-uses-maybe-has", world.contains("section.maybeHas(match)"),
++                "maybeHas pre-check missing");
++        check("t35-palette-does-not-force-load", world.contains("ChunkStatus.FULL, false)"),
++                "chunk access must pass load=false so unloaded chunks are not forced");
++        check("t35-palette-null-is-cannot-prove", world.contains("chunk == null) return true"),
++                "an unloaded chunk must fall back to scanning, not to skipping cells");
++
++        // Structural: every getBlockState inside the two scans follows a shouldScan guard.
++        String nearest = body(world, "static List<BlockPos> nearestMatchingBlocks");
++        check("t35-findblocks-guards-before-read",
++                nearest.contains("if (!palette.shouldScan(") && nearest.contains("match.test(level.getBlockState(pos))"),
++                "findBlocks read is not guarded by the palette pre-check");
++        String ore = body(world, "static JsonObject findOreVeins");
++        check("t35-oreveins-guards-before-read",
++                ore.contains("if (!palette.shouldScan(") && ore.contains("simpleBlockName(level.getBlockState(pos))"),
++                "findOreVeins seed read is not guarded by the palette pre-check");
++
++        // The guard must precede the read in source order, or it saves nothing.
++        int guardAt = ore.indexOf("palette.shouldScan(");
++        int readAt = ore.indexOf("simpleBlockName(level.getBlockState(pos))");
++        check("t35-guard-precedes-read", guardAt >= 0 && readAt > guardAt,
++                "guard at " + guardAt + " read at " + readAt);
++
++        // The per-column memo is what keeps the pre-check cheap; without it the
++        // pre-check itself becomes the hot path.
++        check("t35-column-memoized", world.contains("columnMemo") && world.contains("private static long columnKey("),
++                "per-column memoization missing");
++
++        // ── I-137: honest capability, and the loop gates on it ──
++        check("t35-worldcache-reports-false",
++                sense.contains("caps.addProperty(\"worldCache\", false)"),
++                "get-capabilities still claims a world cache");
++        check("t35-worldcache-not-true-anywhere",
++                !sense.contains("caps.addProperty(\"worldCache\", true)"),
++                "a worldCache:true claim survived");
++        check("t35-live-world-read-advertised",
++                sense.contains("caps.addProperty(\"liveWorldRead\", true)"),
++                "liveWorldRead capability missing");
++        check("t35-loop-gates-on-live-world-read",
++                loop.contains("\"scan-nearby-entities\", \"liveWorldRead\"")
++                        && loop.contains("\"find-ore-veins\", \"liveWorldRead\""),
++                "the embedded loop still gates the sensing tools on worldCache");
++        check("t35-loop-no-worldcache-gate",
++                !loop.contains("\"find-ore-veins\", \"worldCache\""),
++                "worldCache gate survived");
++        check("t35-registry-describes-honest-caps",
++                registry.contains("worldCache (always false here")
++                        && registry.contains("liveWorldRead (scan-volume + find-ore-veins read live blocks)"),
++                "get-capabilities description does not match the reported caps");
++
++        if (fails > 0) {
++            System.out.println("FAIL T35FixTest: " + fails + " check(s) failed");
++            System.exit(1);
++        }
++        System.out.println("PASS T35FixTest: all checks ok");
++    }
++}

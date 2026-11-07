@@ -1,0 +1,412 @@
+P-13 — the loop cannot be wedged, a stop survives, completion is honest
+=======================================================================
+
+CHE: I-150, I-151, I-152, I-154, I-157. Milestone v1.0.4 (ROADMAP-1.0.4.md).
+Applies on top of P-01..P-12 **with P-12 applied before P-11** (see P-12's header).
+
+Five defects, one theme: the agent could not be trusted about its own state.
+
+1. I-150  `AgentLoop.dispatchTool` waited with an unbounded `.join()`. A wedged
+          handler hung the loop thread forever while `agent-stop` set a flag that
+          nothing could reach. Now `.get(toolWaitMs, MILLISECONDS)` with
+          `DEFAULT_TOOL_WAIT_MS = 300_000` (matching McpHttpServer's ceiling),
+          configurable via `agent.json "toolWaitMs"`; on timeout it returns
+          `{ok:false, reason:"tool_timeout", stillRunning:true}`. It does **not**
+          cancel the future: cancelling a lane action would claim the world
+          stopped when it did not. Cancellation belongs with the rail rework (T-127).
+2. I-151  `run()` cleared `stopRequested` on entry and again in `finally`, so a stop
+          pressed between iterations or sessions was erased. A static `PENDING_STOP`
+          latch is set by `requestStop()`, consumed only by `run()`'s first line, and
+          `GoalSession.runSessions` stops the goal when a parked stop exists.
+3. I-152  `goalConfirmed` used `lastAssistant.contains("GOAL_MET")`, so "I could not
+          reach GOAL_MET" and a quoted instruction both reported success. The token
+          must now be the last non-empty line, bare apart from markdown and
+          punctuation, with no refusal phrase in the same reply.
+4. I-154  `iteration()` called `getAsJsonArray("choices")` / `getAsJsonObject("message")`
+          directly, so a server sending a string message or array content surfaced as
+          a Gson cast error. `extractMessage(String)` handles those shapes and throws
+          `transport_error` naming the shape plus the first 200 characters of the body.
+5. I-157  `agent-stop` stopped the loop but not the action, and said only "stop
+          requested". It now names what holds the rail (`railHolder`), cancels it
+          cooperatively only when the rail is busy, and says the action "was asked to
+          cancel" rather than implying it ended.
+
+Pins: 4 checks (I-150) + 4 (I-151) in AgentLoopTest, 6 (I-154) in AgentLoopTest,
+6 (I-152) in AgentGoalTest, 3 (I-157) in QueueTest. Every one was mutation-proved:
+Reverting each behaviour makes exactly the corresponding checks fail.
+Gate after the fixes: `./gradlew build --offline` clean, `SUITES: 29 pass, 0 fail`.
+Status: fixed-in-source. None is `resolved` until a live run shows it (C-118).
+
+--- a/src/client/java/com/hyfuse/bridge/agent/AgentLoop.java
++++ b/src/client/java/com/hyfuse/bridge/agent/AgentLoop.java
+@@ -2,6 +2,7 @@
+ 
+ import com.google.gson.Gson;
+ import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
+ import com.google.gson.JsonObject;
+ import com.google.gson.JsonParser;
+ import com.hyfuse.bridge.mcp.McpToolRegistry;
+@@ -69,6 +70,16 @@
+     private static volatile boolean stopRequested = false;
+     int iterations = 0;
+ 
++    /**
++     * I-150 (CHE): how long one tool call may hold this loop before the loop
++     * gives up waiting. Defaults to the transport's own ceiling
++     * (McpHttpServer.TOOL_CALL_TIMEOUT_MS = 300 000) so the loop is never less
++     * patient than the door the operator uses. agent.json "toolWaitMs"
++     * overrides it; the smoke suite injects a small value instead of waiting.
++     */
++    static final long DEFAULT_TOOL_WAIT_MS = 300_000L;
++    long toolWaitMs = DEFAULT_TOOL_WAIT_MS;
++
+     // package-visible for the smoke suite (same package)
+     int toolCallsTotal = 0;
+     String lastError = null;
+@@ -109,8 +120,26 @@
+         return ACTIVE.compareAndSet(false, true);
+     }
+ 
++    /**
++     * I-151 (CHE): a stop that lands when no loop is running (between sessions,
++     * or just after one finished) is parked here and consumed by the next run's
++     * first line. Without it the stop is lost and the next goal session starts
++     * as if the operator had not asked it to stop.
++     */
++    private static final java.util.concurrent.atomic.AtomicBoolean PENDING_STOP =
++            new java.util.concurrent.atomic.AtomicBoolean(false);
++
+     public static void requestStop() {
++        // Set both: the live one is read by the running loop's iteration and
++        // tool-dispatch checks; the parked one covers the window where a loop
++        // has just ended or has not started yet.
+         stopRequested = true;
++        PENDING_STOP.set(true);
++    }
++
++    /** True when a stop is waiting to be consumed by the next run (tests, status). */
++    static boolean stopPending() {
++        return PENDING_STOP.get();
+     }
+ 
+     public static boolean isActive() {
+@@ -153,7 +182,13 @@
+      */
+     public void run(int maxIterations, JsonObject snapshot, String playbook) {
+         CURRENT = this;
+-        stopRequested = false;
++        // I-151 (CHE): take the stop latch from the operator, never clear it
++        // here. The old code set stopRequested = false on entry AND in the
++        // finally block, so a stop pressed between two iterations, or between
++        // two goal sessions, was silently erased and the bot kept spending
++        // its budget. A stop that arrives before this run starts is consumed
++        // by this line, which is the one legitimate clearing point.
++        stopRequested = PENDING_STOP.getAndSet(false);
+         history = new ArrayList<>();
+         // Goal mode — the seed carries the decomposition directive; the loop
+         // works the goal across the session budget.
+@@ -201,7 +236,10 @@
+             lastEndedError = lastError;
+             CURRENT = null;
+             ACTIVE.set(false);
+-            stopRequested = false;
++            // I-151 (CHE): do NOT clear the latch here. Clearing it in this
++            // block was the second half of the bug: a stop that arrived while
++            // the loop was finishing was wiped a moment later. The latch is
++            // consumed only by the next run's first line.
+         }
+     }
+ 
+@@ -304,12 +342,8 @@
+         request.addProperty("model", model);
+         request.add("messages", messagesForApi(history));
+         request.add("tools", toolsForApi());
+-        JsonObject response = JsonParser.parseString(
+-                transport.call(request)).getAsJsonObject();
+-        JsonArray choices = response.has("choices")
+-                ? response.getAsJsonArray("choices"): new JsonArray();
+-        if (choices.isEmpty()) throw new IllegalStateException("no choices in response");
+-        JsonObject message = choices.get(0).getAsJsonObject().getAsJsonObject("message");
++        // I-154 (CHE): never trust the shape of the body (see extractMessage).
++        JsonObject message = extractMessage(transport.call(request));
+         JsonArray toolCalls = message.has("tool_calls")
+                 && message.get("tool_calls").isJsonArray()
+                 ? message.getAsJsonArray("tool_calls"): new JsonArray();
+@@ -319,7 +353,9 @@
+         if (!message.has("role")) message.addProperty("role", "assistant");
+         history.add(message);
+         if (toolCalls.isEmpty()) {
+-            String text = message.has("content") && !message.get("content").isJsonNull()
++            // I-154 (CHE): some servers send content as an array of parts, and
++            // getAsString() threw a ClassCastException that ended the loop.
++            String text = message.has("content") && message.get("content").isJsonPrimitive()
+                     ? message.get("content").getAsString(): "";
+             return new Iteration(index, false, 0, text);
+         }
+@@ -405,7 +441,25 @@
+             return refused;
+         }
+         try {
+-            return dispatch.apply(name, args).join();
++            // I-150 (CHE): a bare join() waits forever. One tool that never
++            // returns (a wedged lane, a lost future) then ends this loop's
++            // thread with no error, leaves ACTIVE true, and makes agent-stop
++            // set a flag nobody reads. Bound the wait and report honestly.
++            return dispatch.apply(name, args).get(toolWaitMs, java.util.concurrent.TimeUnit.MILLISECONDS);
++        } catch (java.util.concurrent.TimeoutException timeout) {
++            // The action is still running on its own lane; say so, so the model
++            // does not read a later queue_busy as a separate failure. Do NOT
++            // cancel the future: cancelling a lane action lies about the world.
++            JsonObject late = new JsonObject();
++            late.addProperty("ok", false);
++            late.addProperty("reason", "tool_timeout");
++            late.addProperty("tool", name);
++            late.addProperty("waitedMs", toolWaitMs);
++            late.addProperty("stillRunning", true);
++            late.addProperty("message", "The tool did not return within " + toolWaitMs
++                    + " ms. It may still be running in the world. Do not re-issue it"
++                    + " blindly; check the state with a read tool first.");
++            return late;
+         } catch (Throwable t) {
+             Throwable cause = t;
+             while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
+@@ -433,6 +487,28 @@
+         if (model != null && !model.isBlank()) this.model = model;
+     }
+ 
++    /**
++     * I-150 (CHE): did any tool result in this run's history carry the given
++     * machine reason? Package-visible for the smoke suite; the history itself
++     * stays private so nothing outside can rewrite it.
++     */
++    boolean sawToolResult(String reason) {
++        for (JsonObject m : history) {
++            if (!m.has("role") || !"tool".equals(m.get("role").getAsString())) continue;
++            if (!m.has("content") || m.get("content").isJsonNull()) continue;
++            if (m.get("content").getAsString().contains("\"" + reason + "\"")) return true;
++        }
++        return false;
++    }
++
++    /**
++     * I-150 (CHE): override the per-call wait. A value <= 0 is ignored so a
++     * typo in agent.json cannot restore the unbounded wait this replaces.
++     */
++    public void setToolWaitMs(long ms) {
++        if (ms > 0) this.toolWaitMs = ms;
++    }
++
+     // ── Agent toolset (T4.2, docs/AGENT_TOOLSET.md) ──────────────────
+     // Ring 1: lean deliberative surface. The full 79-tool registry stays
+     // on the MCP/OpenAPI operator doors — this filter only shapes what the
+@@ -569,6 +645,77 @@
+             + " from tool results), what is left, the exact next step, and the player's"
+             + " safety state. Do not write the completion token.";
+ 
++    /**
++     * I-154 (CHE): pick the assistant message out of a chat-completions body
++     * without trusting its shape. OpenAI-compatible servers disagree in
++     * practice: choices can be missing, message can be a bare string, and
++     * content can be an array of parts. The old code called
++     * getAsJsonArray("choices") / getAsJsonObject("message") directly, so any
++     * of those shapes surfaced as a ClassCastException that ended the whole
++     * run with a message like "java.lang.String cannot be cast to
++     * com.google.gson.JsonObject" — useless to the operator.
++     *
++     * @return the message object, never null
++     * @throws IllegalStateException with a transport_error tag, the shape that
++     *         arrived, and the first 200 characters of the raw body
++     */
++    static JsonObject extractMessage(String rawBody) {
++        String tag = "transport_error";
++        JsonElement parsed;
++        try {
++            parsed = JsonParser.parseString(rawBody);
++        } catch (Exception e) {
++            throw new IllegalStateException(tag + ": body is not JSON ("
++                    + e.getClass().getSimpleName() + "): " + clip(rawBody));
++        }
++        if (parsed == null || !parsed.isJsonObject()) {
++            throw new IllegalStateException(tag + ": body is "
++                    + (parsed == null ? "null" : parsed.getClass().getSimpleName())
++                    + ", not an object: " + clip(rawBody));
++        }
++        JsonObject response = parsed.getAsJsonObject();
++        JsonElement choicesEl = response.get("choices");
++        if (choicesEl == null || !choicesEl.isJsonArray() || choicesEl.getAsJsonArray().isEmpty()) {
++            // An error body often carries {"error":{"message":...}} instead.
++            JsonElement err = response.get("error");
++            String why = err != null && err.isJsonObject() && err.getAsJsonObject().has("message")
++                    ? ": " + err.getAsJsonObject().get("message").getAsString()
++                    : "";
++            throw new IllegalStateException(tag + ": no choices in response" + why
++                    + " (body: " + clip(rawBody) + ")");
++        }
++        JsonElement firstEl = choicesEl.getAsJsonArray().get(0);
++        if (!firstEl.isJsonObject()) {
++            throw new IllegalStateException(tag + ": first choice is not an object: " + clip(rawBody));
++        }
++        JsonElement messageEl = firstEl.getAsJsonObject().get("message");
++        if (messageEl != null && messageEl.isJsonObject()) {
++            return messageEl.getAsJsonObject();
++        }
++        if (messageEl != null && messageEl.isJsonPrimitive()) {
++            // Some servers answer {"message": "text"} — treat it as content.
++            JsonObject synthetic = new JsonObject();
++            synthetic.addProperty("role", "assistant");
++            synthetic.addProperty("content", messageEl.getAsString());
++            return synthetic;
++        }
++        if (firstEl.getAsJsonObject().has("text")) {
++            // Legacy completions shape: {"choices":[{"text":"..."}]}.
++            JsonObject synthetic = new JsonObject();
++            synthetic.addProperty("role", "assistant");
++            synthetic.addProperty("content", firstEl.getAsJsonObject().get("text").getAsString());
++            return synthetic;
++        }
++        throw new IllegalStateException(tag + ": choice has no usable message: " + clip(rawBody));
++    }
++
++    /** First 200 characters of a body, for an error message that stays readable. */
++    private static String clip(String s) {
++        if (s == null) return "<null>";
++        String one = s.replaceAll("\\s+", " ").trim();
++        return one.length() <= 200 ? one : one.substring(0, 200) + "…";
++    }
++
+     /** I-103: one tools-free request for a progress summary; null on any failure. */
+     String budgetSummary() {
+         try {
+--- a/src/client/java/com/hyfuse/bridge/agent/GoalSession.java
++++ b/src/client/java/com/hyfuse/bridge/agent/GoalSession.java
+@@ -96,6 +96,13 @@
+     private static void runSessions(Minecraft client, GoalSession gs, BiFunctionSupplier dispatchSupplier) {
+         try {
+             for (int s = 0; s < SESSION_CAP && !gs.stopRequested && !gs.goalMet; s++) {
++                // I-151 (CHE): a stop that arrived while the previous session's
++                // loop was shutting down is parked in AgentLoop, not in this
++                // object. Without this check the next session started anyway.
++                if (AgentLoop.stopPending()) {
++                    gs.stopRequested = true;
++                    break;
++                }
+                 gs.sessionsCompleted = s;
+                 gs.statusText = "session " + (s + 1) + "/" + SESSION_CAP;
+                 JsonObject snapshot = com.hyfuse.bridge.dispatch.ToolDispatcher.getAgentSnapshotPublic(client);
+@@ -105,6 +112,7 @@
+                         new AgentLoop.HttpTransport(url(), apiKey()));
+                 loop.setModel(model());
+                 loop.setSystemRole(systemRole());
++                loop.setToolWaitMs(toolWaitMs());
+                 // I-101 (CHE): hold the loop's ACTIVE flag for the session so
+                 // agent-status is truthful and agent-start cannot launch a
+                 // second loop on the same player (run() clears it on exit).
+@@ -197,6 +205,17 @@
+         return cfg != null && cfg.has("maxIterations") ? cfg.get("maxIterations").getAsInt(): 8;
+     }
+ 
++    /** I-150 (CHE): agent.json "toolWaitMs"; 0 means "use the loop default". */
++    static long toolWaitMs() {
++        JsonObject cfg = AgentLoop.loadConfig();
++        if (cfg == null || !cfg.has("toolWaitMs")) return 0L;
++        try {
++            return cfg.get("toolWaitMs").getAsLong();
++        } catch (RuntimeException bad) {
++            return 0L; // a malformed value must never restore the unbounded wait
++        }
++    }
++
+     /** Supplier of the dispatch BiFunction (ToolDispatcher::dispatch shape). */
+     public interface BiFunctionSupplier {
+         java.util.function.BiFunction<String, JsonObject,
+@@ -214,7 +233,39 @@
+         return loop.lastAssistant != null && loop.iterations > 0
+                 && loop.lastError == null
+                 && !loop.budgetSummaryUsed // I-103: a forced summary never confirms
+-                && loop.lastAssistant.contains("GOAL_MET");
++                && claimsGoalMet(loop.lastAssistant);
++    }
++
++    /**
++     * I-152 (CHE): `contains("GOAL_MET")` counted a goal as met whenever the
++     * token appeared anywhere, so "I could not reach GOAL_MET" and a model
++     * quoting its own instructions both reported success. The token only
++     * counts when it is the last non-empty line of the reply, alone apart
++     * from punctuation, and the same reply does not also admit a refusal.
++     */
++    static boolean claimsGoalMet(String text) {
++        if (text == null) return false;
++        String[] lines = text.split("\\R");
++        String last = null;
++        for (int i = lines.length - 1; i >= 0; i--) {
++            if (!lines[i].isBlank()) {
++                last = lines[i];
++                break;
++            }
++        }
++        if (last == null) return false;
++        // Strip decoration a model puts round a token: markdown, quotes, punctuation.
++        String bare = last.trim()
++                .replaceAll("^[\\s*_`#>\\-\"']+", "")
++                .replaceAll("[\\s*_`<\"'.!,;:)+-]+$", "")
++                .trim();
++        if (!bare.equals("GOAL_MET")) return false;
++        String whole = text.toLowerCase(java.util.Locale.ROOT);
++        for (String refusal : new String[] {"could not", "cannot", "can't",
++                "unable to", "unable", "failed to", "not able to"}) {
++            if (whole.contains(refusal)) return false;
++        }
++        return true;
+     }
+ 
+     static String truncate(String s, int max) {
+--- a/src/client/java/com/hyfuse/bridge/dispatch/ToolDispatcher.java
++++ b/src/client/java/com/hyfuse/bridge/dispatch/ToolDispatcher.java
+@@ -1043,10 +1043,44 @@
+         // I-102 (CHE): also end the goal session, or its supervisor starts
+         // the next of its 5 sessions right after this one stops.
+         com.hyfuse.bridge.agent.GoalSession.requestStop();
++        // I-157 (CHE): stopping the loop does not stop the ACTION. A 60 s mine
++        // or a five-minute goto used to keep the rail after the operator said
++        // stop, and with no bound on the loop's wait the two faults combined
++        // into "stop does nothing". Name what holds the rail before cancelling
++        // it, so the reply says what actually happened.
++        JsonObject rail = QueueTelemetry.snapshot();
++        boolean held = rail.has("active") && rail.get("active").getAsBoolean();
++        if (held) {
++            cancelCurrent(); // safe when idle (I-122); observes CANCELLED at boundaries
++        }
++        return stopSummary(rail);
++    }
++
++    /**
++     * I-157 (CHE): build the honest agent-stop reply. Extracted so the smoke
++     * suite can pin the wording without a Minecraft client: the operator must
++     * be told whether anything was actually on the rail, because "stop
++     * requested" used to imply the action had ended.
++     */
++    static JsonObject stopSummary(JsonObject rail) {
++        boolean held = rail != null && rail.has("active") && rail.get("active").getAsBoolean();
++        String holder = held && rail.has("kind") && rail.get("kind").isJsonPrimitive()
++                ? rail.get("kind").getAsString() : null;
+         JsonObject out = new JsonObject();
+         out.addProperty("ok", true);
+-        out.addProperty("message", "Stop requested; the loop exits after the current "
+-                + "iteration. Poll agent-status until active=false.");
++        out.addProperty("loopStopRequested", true);
++        out.addProperty("railWasBusy", held);
++        if (holder != null) {
++            out.addProperty("railHolder", holder);
++            out.addProperty("message", "Stop requested. The loop exits after the current "
++                    + "iteration and the running action (" + holder + ") was asked to cancel; "
++                    + "an action that cannot be interrupted runs to its own end — poll "
++                    + "agent-status until active=false.");
++        } else {
++            out.addProperty("message", "Stop requested; nothing was running on the rail. "
++                    + "The loop exits after the current iteration. Poll agent-status "
++                    + "until active=false.");
++        }
+         return out;
+     }
+     /**

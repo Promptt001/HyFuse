@@ -1,0 +1,226 @@
+# P-10 — scan budgets: section-palette pre-check + honest capability (CHE I-124, I-137; T-123)
+#
+# Status: PROPOSED, UNBUILT against a live client. Generated 2026-10-25 against
+# the tree produced by P-01…P-09 (upstream HyFuse-main.zip, sha256 1de23adb...f40e).
+# Apply P-01…P-09 in order, then this one, with patch -p1 from the repo root;
+# then build + the workspace suite run (27 suites).
+# Pinned by the workspace-only suite T35FixTest (14 offline source pins; not part
+# of the 21-suite series). Two pin families were mutation-checked on 2026-10-25:
+# setting worldCache back to true fails 2 pins, and deleting the findOreVeins
+# seed guard fails 2 pins.
+#
+# I-124 — large scans ran on the client thread reading every cell. findBlocks
+# allows radius <= 128 (257^3 = 16.8M cells) and it at least prunes once it has
+# enough hits; findOreVeins has no early exit at all and evaluates
+# simpleBlockName(level.getBlockState(pos)) per cell over a full 129^3 cube at
+# its default radius 64 (~2.1M cells). The cost is worst exactly when nothing
+# matches, which is the common "no ore here" answer.
+#
+# Fix: prefetch a verdict per 16^3 section from the chunk's palette and skip
+# sections that cannot match, before any getBlockState call.
+#   - LevelChunkSection.maybeHas(Predicate<BlockState>) is a palette-only test:
+#     false is proof that no cell in that section can match.
+#   - Chunks are fetched with ChunkStatus.FULL and load=false, which returns
+#     null outside the loaded range instead of forcing generation (verified in
+#     ClientChunkCache bytecode: aconst_null when load==false and absent,
+#     emptyChunk when load==true).
+#   - A null chunk, null section or out-of-range section index means "cannot
+#     prove a miss", and the cells are scanned exactly as before. The pre-check
+#     can therefore only remove work, never results.
+#   - Verdicts are memoized per chunk column, because a radius scan revisits one
+#     column once per y level; the findOreVeins seed loop is reordered
+#     dy-outermost to reuse that memo. Vein output order is unchanged because
+#     veins are sorted by _dist after collection.
+#
+# I-137 — get-capabilities reported worldCache:true although no world cache
+# exists (MoveTools/WorldTools both say reads are live), and AgentLoop's
+# Ring-2 gating admitted find-ore-veins and scan-nearby-entities on that false
+# key. Now worldCache:false plus a truthful liveWorldRead:true, with the gate
+# moved onto the honest name. worldCache is kept as a key, now false, so older
+# clients that read it do not break. AgentLoopTest and the get-capabilities
+# description are updated with the gate.
+#
+# NOT DONE HERE: T-123's frame-time acceptance clause ("measure before/after")
+# is unmeasured — it needs a live client. Chunking the scans across ticks is
+#   The gate rename lands with AgentLoopTest (part of the series since P-07),
+#   or the assembled tree would keep pinning the old key and fail.
+#   Files: WorldTools, SenseTools, AgentLoop, McpToolRegistry, AgentLoopTest.
+diff -ruN p10a/src/client/java/com/hyfuse/bridge/agent/AgentLoop.java p10b/src/client/java/com/hyfuse/bridge/agent/AgentLoop.java
+--- a/src/client/java/com/hyfuse/bridge/agent/AgentLoop.java	2026-10-25 01:12:39.226269061 +0000
++++ b/src/client/java/com/hyfuse/bridge/agent/AgentLoop.java	2026-10-25 01:12:39.230269453 +0000
+@@ -459,8 +459,8 @@
+             "explore", "baritonePresent",
+             "follow-player", "baritonePresent",
+             "fly-to", "baritonePresent",
+-            "scan-nearby-entities", "worldCache",
+-            "find-ore-veins", "worldCache");
++            "scan-nearby-entities", "liveWorldRead",
++            "find-ore-veins", "liveWorldRead");
+ 
+     /** Presence snapshot consulted by toolsForApi for Ring-2 gating. */
+     static volatile Map<String, Boolean> capabilityPresence = Map.of();
+diff -ruN p10a/src/client/java/com/hyfuse/bridge/dispatch/SenseTools.java p10b/src/client/java/com/hyfuse/bridge/dispatch/SenseTools.java
+--- a/src/client/java/com/hyfuse/bridge/dispatch/SenseTools.java	2026-10-25 01:12:39.246271027 +0000
++++ b/src/client/java/com/hyfuse/bridge/dispatch/SenseTools.java	2026-10-25 01:12:39.254271812 +0000
+@@ -47,7 +47,12 @@
+         caps.addProperty("biomeFix", false); // snapshot carries position but no biome name (honest)
+         caps.addProperty("goals", true); // navigate-v2 goal param (Baritone goal taxonomy)
+         caps.addProperty("processEngine", false); // no 20 Hz ProcessEngine here; the queue worker owns composites
+-        caps.addProperty("worldCache", true); // scan-volume + find-ore-veins read layers
++        // I-137: there is no world cache here. Fabric mode reads live world blocks
++        // (MoveTools/WorldTools say so in their own comments), so reporting a
++        // cache was a lie the embedded loop then relied on. Kept as a key for
++        // compatibility with older clients, but it now reports the truth.
++        caps.addProperty("worldCache", false);
++        caps.addProperty("liveWorldRead", true); // scan-volume + find-ore-veins read live blocks
+         caps.addProperty("scanVolume", true);
+         caps.addProperty("findOreVeins", true);
+         caps.addProperty("eventFilter", true); // get-events filter + sinceVersion
+diff -ruN p10a/src/client/java/com/hyfuse/bridge/dispatch/WorldTools.java p10b/src/client/java/com/hyfuse/bridge/dispatch/WorldTools.java
+--- a/src/client/java/com/hyfuse/bridge/dispatch/WorldTools.java	2026-10-25 01:12:39.270273386 +0000
++++ b/src/client/java/com/hyfuse/bridge/dispatch/WorldTools.java	2026-10-25 01:12:39.278274172 +0000
+@@ -13,6 +13,9 @@
+ import net.minecraft.world.level.LightLayer;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.block.state.properties.Property;
++import net.minecraft.world.level.chunk.ChunkAccess;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import net.minecraft.world.level.chunk.status.ChunkStatus;
+ 
+ import java.util.ArrayList;
+ import java.util.HashMap;
+@@ -42,10 +45,68 @@
+      * current maxCount-th hit (every cell in shell r is at least r away).
+      * Call on the client thread (it reads the level directly).
+      */
++    /**
++     * Per-column section-palette pre-check (I-124).
++     *
++     * A section's palette proves a negative: if the palette holds no block that
++     * can satisfy the predicate, no cell in that 16^3 section can match, so the
++     * whole section is skipped without a getBlockState call. Verdicts are
++     * memoized per (chunk column, section index) for one scan, because a radius
++     * scan revisits the same column many times (once per y level).
++     *
++     * Sections are only consulted for chunks already loaded: the accessor is
++     * called with load=false, which returns null outside the loaded range rather
++     * than forcing a chunk to generate. A null (or absent) section is treated as
++     * "cannot prove a miss", so the cells are scanned as before. The pre-check
++     * therefore only ever removes work, never results.
++     */
++    static final class SectionPaletteFilter {
++        private final ClientLevel level;
++        private final java.util.function.Predicate<BlockState> match;
++        private final Map<Long, boolean[]> columnMemo = new HashMap<>();
++
++        SectionPaletteFilter(ClientLevel level, java.util.function.Predicate<BlockState> match) {
++            this.level = level;
++            this.match = match;
++        }
++
++        private static long columnKey(int chunkX, int chunkZ) {
++            return ((long) chunkX << 32) | (chunkZ & 0xffffffffL);
++        }
++
++        /** True when the cell must be examined; false only when the palette proves it cannot match. */
++        boolean shouldScan(int x, int y, int z) {
++            int chunkX = x >> 4;
++            int chunkZ = z >> 4;
++            int sectionIndex = level.getSectionIndex(y);
++            if (sectionIndex < 0 || sectionIndex >= level.getSectionsCount()) return true;
++            long key = columnKey(chunkX, chunkZ);
++            boolean[] verdicts = columnMemo.get(key);
++            if (verdicts == null) {
++                ChunkAccess chunk = level.getChunkSource()
++                        .getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
++                if (chunk == null) return true; // not loaded: cannot prove a miss
++                verdicts = new boolean[chunk.getSections().length];
++                java.util.Arrays.fill(verdicts, true);
++                columnMemo.put(key, verdicts);
++                LevelChunkSection[] sections = chunk.getSections();
++                for (int s = 0; s < sections.length && s < verdicts.length; s++) {
++                    LevelChunkSection section = sections[s];
++                    // maybeHas is a palette-only test: false here is proof.
++                    verdicts[s] = section == null || section.hasOnlyAir() || section.maybeHas(match);
++                }
++            }
++            if (sectionIndex >= verdicts.length) return true;
++            return verdicts[sectionIndex];
++        }
++    }
++
+     static List<BlockPos> nearestMatchingBlocks(ClientLevel level, BlockPos origin, int radius,
+             int maxCount, java.util.function.Predicate<BlockState> match) {
+         List<BlockPos> hits = new ArrayList<>();
+         if (maxCount < 1) maxCount = 1;
++        // I-124: skip sections whose palette proves they cannot match.
++        SectionPaletteFilter palette = new SectionPaletteFilter(level, match);
+         java.util.Comparator<BlockPos> byDistance =
+                 java.util.Comparator.comparingDouble(p -> p.distSqr(origin));
+         double cutoff = Double.MAX_VALUE;
+@@ -57,6 +118,7 @@
+                     int step = onFace ? 1 : Math.max(1, 2 * r);
+                     for (int dz = -r; dz <= r; dz += step) {
+                         BlockPos pos = origin.offset(dx, dy, dz);
++                        if (!palette.shouldScan(pos.getX(), pos.getY(), pos.getZ())) continue;
+                         if (match.test(level.getBlockState(pos))) hits.add(pos);
+                     }
+                 }
+@@ -577,11 +639,18 @@
+         BlockPos origin = client.player.blockPosition();
+         int radius = Math.min(maxDistance, 128);
+         // Seed: scan a radius for matching ore cells.
++        // I-124: this used to be a full cube with a registry-name string build
++        // per cell (129^3 = 2.1M cells at radius 64, worst when nothing matches).
++        // The palette pre-check removes sections that provably hold no ore.
++        java.util.function.Predicate<BlockState> oreMatch =
++                state -> matchNames.contains(simpleBlockName(state));
++        SectionPaletteFilter palette = new SectionPaletteFilter(level, oreMatch);
+         java.util.List<BlockPos> seeds = new ArrayList<>();
+-        for (int dx = -radius; dx <= radius; dx++) {
+-            for (int dy = -radius; dy <= radius; dy++) {
++        for (int dy = -radius; dy <= radius; dy++) {
++            for (int dx = -radius; dx <= radius; dx++) {
+                 for (int dz = -radius; dz <= radius; dz++) {
+                     BlockPos pos = origin.offset(dx, dy, dz);
++                    if (!palette.shouldScan(pos.getX(), pos.getY(), pos.getZ())) continue;
+                     String simple = simpleBlockName(level.getBlockState(pos));
+                     if (matchNames.contains(simple)) seeds.add(pos);
+                 }
+diff -ruN p10a/src/client/java/com/hyfuse/bridge/mcp/McpToolRegistry.java p10b/src/client/java/com/hyfuse/bridge/mcp/McpToolRegistry.java
+--- a/src/client/java/com/hyfuse/bridge/mcp/McpToolRegistry.java	2026-10-25 01:12:39.294275745 +0000
++++ b/src/client/java/com/hyfuse/bridge/mcp/McpToolRegistry.java	2026-10-25 01:12:39.302276531 +0000
+@@ -895,7 +895,9 @@
+                         + "its own fallback. Caps: toolSelector (dig-block autoTool+telemetry), blockInfo (get-block-info "
+                         + "enrichment), inventoryEnrich (list-inventory durability/enchants), biomeFix (biome name in "
+                         + "position reads), goals (navigate-v2 GoalSpec), processEngine (20Hz engine — false here; the "
+-                        + "task-queue worker owns composites), worldCache/scanVolume/findOreVeins, eventFilter "
++                        + "task-queue worker owns composites), worldCache (always false here: there is no world cache, "
++                        + "reads are live), liveWorldRead (scan-volume + find-ore-veins read live blocks), "
++                        + "scanVolume/findOreVeins, eventFilter "
+                         + "(get-events filter/sinceVersion), materialPalette, mine/build/getToBlock/follow/explore/guard "
+                         + "process caps (queue handlers), containers, craftWithDeps, costColumns, inventoryOrganize, "
+                         + "queueProcess (enqueue-tasks).",
+diff -ruN p10a/tools/mcp_smoke/AgentLoopTest.java p10b/tools/mcp_smoke/AgentLoopTest.java
+--- a/tools/mcp_smoke/AgentLoopTest.java	2026-10-25 01:12:39.318278103 +0000
++++ b/tools/mcp_smoke/AgentLoopTest.java	2026-10-25 01:12:39.326278890 +0000
+@@ -108,14 +108,16 @@
+                         && names.contains("farm-plot"),
+                 "spine tool missing");
+         // Ring-2 gating: with an empty presence snapshot, gated tools hidden;
+-        // with worldCache=true, the gated sensing tools appear.
+-        AgentLoop.capabilityPresence = Map.of("worldCache", true);
++        // with liveWorldRead=true, the gated sensing tools appear. (I-137: the
++        // old gate key was worldCache, which reported a cache that does not
++        // exist; the sensing tools read live blocks.)
++        AgentLoop.capabilityPresence = Map.of("liveWorldRead", true);
+         JsonArray gated = AgentLoop.toolsForApi();
+         Set<String> gatedNames = new HashSet<>();
+         for (var el : gated) {
+             gatedNames.add(el.getAsJsonObject().getAsJsonObject("function").get("name").getAsString());
+         }
+-        check("worldCache=true admits scan-nearby-entities + find-ore-veins",
++        check("liveWorldRead=true admits scan-nearby-entities + find-ore-veins",
+                 gatedNames.contains("scan-nearby-entities") && gatedNames.contains("find-ore-veins")
+                         && gatedNames.size() == 36, "gated size " + gatedNames.size());
+         AgentLoop.capabilityPresence = Map.of(); // restore default
