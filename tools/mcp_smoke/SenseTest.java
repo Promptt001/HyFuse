@@ -87,7 +87,7 @@ public class SenseTest {
                 {"Steve starved to death", "starvation"},
                 {"Steve was pricked to death by a cactus", "hazard_block"},
                 {"Steve withered away", "wither"},
-                {"Steve fell out of the world", "fall"}, // 'fell' check precedes the void branch
+                {"Steve fell out of the world", "void"}, // checked before "fell"
                 {"Steve was consumed by the void", "void"},
                 {null, "unknown"},
                 {"something odd", "unknown"},

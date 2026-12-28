@@ -1,4 +1,4 @@
-# HyFuse CI — build + full offline smoke gate (21 suites).
+# HyFuse CI — build + full offline smoke gate (every suite in run_suites.sh).
 #
 # The smoke gate is fully headless: the suites boot McpHttpServer against
 # null/stub dispatchers and inject capability maps directly — no Minecraft
@@ -50,5 +50,5 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Smoke suites (11/11 gate)
+      - name: Smoke suites
         run: bash tools/mcp_smoke/run_suites.sh

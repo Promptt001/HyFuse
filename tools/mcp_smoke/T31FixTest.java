@@ -105,7 +105,7 @@ public class T31FixTest {
         // 2. Policy actions own the rail.
         String policy = body(all, "public static java.util.concurrent.CompletableFuture<JsonObject> runPolicyAction(");
         check("t31-policy-found", !policy.isEmpty(), "runPolicyAction() not located");
-        int exec = policy.indexOf("QUEUE_EXECUTOR.execute(");
+        int exec = policy.indexOf("lane.execute(");
         check("t31-policy-clears-stale-cancel",
                 exec >= 0 && policy.indexOf("CANCEL_REQUESTED.set(false)", exec) > exec,
                 "runPolicyAction does not clear a stale cancel request on entry — it "
@@ -131,7 +131,7 @@ public class T31FixTest {
                 "runPolicyAction completes its future before releasing the rail lease — a "
                         + "follow-up call can then see a stale rail and report queue_busy (I-133)");
         check("t31-policy-telemetry-balanced",
-                policy.contains("QueueTelemetry.begin(") && policy.contains("QueueTelemetry.end()"),
+                policy.contains("QueueTelemetry.begin(") && policy.contains("QueueTelemetry.end(op)"),
                 "runPolicyAction does not close its telemetry span");
 
         // 3. A standing cycle starts clean.

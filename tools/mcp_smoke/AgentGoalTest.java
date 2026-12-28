@@ -112,7 +112,8 @@ public final class AgentGoalTest {
         check("AgentMode reflect rows count", AgentMode.REFLECT_ROW_COUNT() == 3, "");
 
         // 5. GoalSession constants + pure helpers.
-        check("GoalSession session cap", GoalSession.MAX_SESSIONS() == 5, "");
+        check("GoalSession default budget has limits", GoalSession.budget().turns() >= 40
+                && GoalSession.budget().minutes() > 0 && GoalSession.budget().tokens() > 0, "");
         check("GoalSession truncate", GoalSession.truncate("abcdefgh", 5).length() == 5, "");
 
         // 6. HyFuseCommandCore pure routing: usage + unknown subcommand +
@@ -158,65 +159,17 @@ public final class AgentGoalTest {
         check("carry-over seed still carries goal",
                 content3.contains("get iron ingots"), "no goal");
 
-        // 8. I-006 marker classification: goalConfirmed accepts ONLY the
-        //    explicit GOAL_MET token in a clean session that ran;
-        //    inability reports and errors are not success. (The old
-        //    heuristic treated any non-blank final text as met.)
-        // I-152 (CHE): the token must be the LAST non-empty line, on its own.
-        check("GOAL_MET as the final line confirms the goal",
-                GoalSession.goalConfirmed(finishedLoop("Smelted 3 ingots, back at standby.\nGOAL_MET")),
-                "final-line token not confirmed");
-        check("mid-sentence GOAL_MET does not confirm (I-152)",
-                !GoalSession.goalConfirmed(finishedLoop("Smelted 3 ingots, back at standby. GOAL_MET")),
-                "a token mentioned mid-prose counted as success");
-        check("GOAL_MET after a refusal does not confirm (I-152)",
-                !GoalSession.goalConfirmed(finishedLoop(
-                        "I could not reach the ravine, so the smelter is cold.\nGOAL_MET")),
-                "refusal plus token counted as success");
-        check("quoted GOAL_MET instructions do not confirm (I-152)",
-                !GoalSession.goalConfirmed(finishedLoop(
-                        "The playbook says to end with \"GOAL_MET\" when done.\nStill working.")),
-                "a quoted token counted as success");
-        check("GOAL_MET with markdown decoration still confirms (I-152)",
-                GoalSession.goalConfirmed(finishedLoop("**GOAL_MET**")),
-                "decorated final token not confirmed");
-        check("GOAL_MET with trailing blank lines confirms (I-152)",
-                GoalSession.goalConfirmed(finishedLoop("done\nGOAL_MET\n\n")),
-                "trailing blank lines broke confirmation");
-        check("inability report is not success",
-                !GoalSession.goalConfirmed(finishedLoop("I could not do it — the ravine is too dangerous.")),
-                "inability report classified as met");
-        check("empty assistant text is not success",
-                !GoalSession.goalConfirmed(finishedLoop("")),
-                "blank reply classified as met");
-        check("null assistant text is not success",
-                !GoalSession.goalConfirmed(finishedLoop(null)),
-                "null reply classified as met");
-        AgentLoop errored = finishedLoop("the smelter is done GOAL_MET");
-        errored.lastError = "connection reset";
-        check("erroring session is not success",
-                !GoalSession.goalConfirmed(errored),
-                "errored reply classified as met");
-        AgentLoop zeroIter = finishedLoop("GOAL_MET");
-        zeroIter.iterations = 0;
-        check("zero-iteration session is not success",
-                !GoalSession.goalConfirmed(zeroIter),
-                "no-run reply classified as met");
+        // 8. The model's word never ends a goal. Up to 1.0.5 a last line "GOAL_MET" did.
+        //    GoalRunTest and GoalSessionTest prove the replacement: the game decides.
+        check("the seed no longer asks for a completion token", !seed.contains("GOAL_MET"), "token still in the seed");
+        check("the seed says who checks", seed.contains("the game checks the goal"), "no word on the check");
+        check("the seed gives a way to stop honestly",
+                seed.contains("BLOCKED:") && seed.contains("NEED_OPERATOR:"), "no way to report a block");
 
         System.out.println(failures == 0
                 ? "AgentGoalTest: ALL PASS"
                 : "AgentGoalTest: " + failures + " FAILURE(S)");
         if (failures > 0) System.exit(1);
-    }
-
-    /** A finished-loop fixture for goalConfirmed checks (clean 2-iter run). */
-    static AgentLoop finishedLoop(String finalAssistantText) {
-        AgentLoop loop = new AgentLoop(
-                (name, a) -> CompletableFuture.completedFuture(new JsonObject()),
-                request -> "{}");
-        loop.iterations = 2;
-        loop.lastAssistant = finalAssistantText;
-        return loop;
     }
 
     /** Wrap a transport to capture each request for seed assertions. */

@@ -122,7 +122,7 @@ public final class AgentLoopTest {
         for (var el : tools) {
             names.add(el.getAsJsonObject().getAsJsonObject("function").get("name").getAsString());
         }
-        check("agent toolset size is Ring-1 only (34)", names.size() == 34,
+        check("agent toolset size is Ring-1 only (35)", names.size() == 35,
                 "size " + names.size());
         check("agent toolset excludes operator tools",
                 !names.contains("agent-stop") && !names.contains("send-chat")
@@ -148,7 +148,7 @@ public final class AgentLoopTest {
         }
         check("liveWorldRead=true admits scan-nearby-entities + find-ore-veins",
                 gatedNames.contains("scan-nearby-entities") && gatedNames.contains("find-ore-veins")
-                        && gatedNames.size() == 36, "gated size " + gatedNames.size());
+                        && gatedNames.size() == 37, "gated size " + gatedNames.size());
         AgentLoop.capabilityPresence = Map.of(); // restore default
 
         // 4. Full two-iteration loop with a scripted transport.
@@ -361,8 +361,6 @@ public final class AgentLoopTest {
         check("budget summary captured", loop6.budgetSummaryUsed
                 && loop6.lastAssistant != null && loop6.lastAssistant.startsWith("Mined 3 logs"),
                 String.valueOf(loop6.lastAssistant));
-        check("forced summary never confirms a goal", !GoalSession.goalConfirmed(loop6),
-                "summary with token counted as GOAL_MET");
 
         // 10. I-150 (CHE): a tool that never returns must not wedge the loop.
         // Before the fix, dispatchTool called .join() and this test would hang

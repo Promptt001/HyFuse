@@ -86,10 +86,14 @@ declare -A M=(
   [T37OxygenTest]=com.hyfuse.bridge.dispatch.T37OxygenTest
   [RailLeaseTest]=com.hyfuse.bridge.dispatch.RailLeaseTest
   [SafetyAssessTest]=com.hyfuse.bridge.sense.SafetyAssessTest
+  [GoalRunTest]=com.hyfuse.bridge.mind.GoalRunTest
+  [MindTest]=com.hyfuse.bridge.mind.MindTest
+  [BaritoneGateTest]=com.hyfuse.bridge.dispatch.BaritoneGateTest
+  [WorldMemoryTest]=com.hyfuse.bridge.sense.WorldMemoryTest
 )
 LOG_DOC=$(mktemp)
 trap 'rm -f "$LOG_DOC"' EXIT
-ORDER="SlotMapTest SafetyAssessTest CraftResolverTest QueueTest SenseTest SendChatGuardTest Smoke Smoke2 OpenApiTest TransportContractTest PlaybookTest PersistenceTest AgentLoopTest AgentGoalTest LaneRoutingTest LiveFixTest T20FixTest T22FixTest T24FixTest T26FixTest T28FixTest T29FixTest T30FixTest T31FixTest T32FixTest T33FixTest T34FixTest T35FixTest T36FixTest T37OxygenTest RailLeaseTest"
+ORDER="SlotMapTest SafetyAssessTest CraftResolverTest QueueTest SenseTest SendChatGuardTest Smoke Smoke2 OpenApiTest TransportContractTest PlaybookTest PersistenceTest AgentLoopTest AgentGoalTest LaneRoutingTest LiveFixTest T20FixTest T22FixTest T24FixTest T26FixTest T28FixTest T29FixTest T30FixTest T31FixTest T32FixTest T33FixTest T34FixTest T35FixTest T36FixTest T37OxygenTest RailLeaseTest GoalRunTest MindTest WorldMemoryTest BaritoneGateTest"
 pass=0; fail=0
 
 # Documentation truth gates (ROADMAP-1.0.4 R5). These compare the operator
