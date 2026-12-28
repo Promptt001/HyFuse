@@ -42,7 +42,7 @@ final class QueueTelemetry {
     private static final Object LOCK = new Object();
 
     /** Worker start: install a fresh operation slot. */
-    static void begin(String tool) {
+    static String begin(String tool) {
         synchronized (LOCK) {
             stateVersion++;
             id = "op-" + stateVersion;
@@ -54,6 +54,17 @@ final class QueueTelemetry {
             totalTasks = -1;
             currentTaskTool = null;
             currentTaskName = null;
+            return id;
+        }
+    }
+
+    /**
+     * Clear the slot only when it still belongs to this operation. An interrupted action
+     * ends after the reflex that replaced it has begun, and must not erase its record.
+     */
+    static void end(String operationId) {
+        synchronized (LOCK) {
+            if (operationId != null && operationId.equals(id)) end();
         }
     }
 

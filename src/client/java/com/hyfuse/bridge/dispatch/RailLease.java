@@ -52,6 +52,9 @@ public final class RailLease {
         private final String id;
         private final long acquiredAtMs;
         private final AtomicBoolean released = new AtomicBoolean(false);
+        private final java.util.concurrent.CountDownLatch exited = new java.util.concurrent.CountDownLatch(1);
+        private volatile String preemptedBy;
+        private volatile Lease replaced;
 
         private Lease(RailLease owner, Kind kind, String id, long acquiredAtMs) {
             this.owner = owner;
@@ -76,11 +79,27 @@ public final class RailLease {
             return released.get();
         }
 
+        /** Who took the rail from this holder, or null. */
+        public String preemptedBy() {
+            return preemptedBy;
+        }
+
+        /** The holder this lease was taken from, or null when the rail was free. */
+        public Lease replaced() {
+            return replaced;
+        }
+
+        /** Wait until the holder has really stopped, not only been told to. */
+        public boolean awaitExit(long ms) throws InterruptedException {
+            return exited.await(ms, TimeUnit.MILLISECONDS);
+        }
+
         /**
          * Give the rail back. Idempotent, and a no-op for anyone but the holder:
          * a stale lease from a timed-out caller must never free a live one.
          */
         public void release() {
+            exited.countDown();
             if (released.compareAndSet(false, true)) {
                 owner.release(this);
             }
@@ -96,7 +115,7 @@ public final class RailLease {
 
     /**
      * Whether a safety reflex may take the rail from a WORK or MAINT holder.
-     * Q-110; false until the operator rules, which matches today's behaviour.
+     * False here; {@code HyFuseClient} copies the operator's choice from settings.json (safetyPreempt).
      */
     private volatile boolean allowSafetyPreempt = false;
 
@@ -115,6 +134,11 @@ public final class RailLease {
     }
 
     // ── state ───────────────────────────────────────────────────────────────
+
+    /** Is this lease the one that holds the rail now? */
+    public boolean isHeldBy(Lease lease) {
+        return gate.get() && currentLease == lease;
+    }
 
     public boolean isHeld() {
         return gate.get();
@@ -214,23 +238,32 @@ public final class RailLease {
      * next boundary, but calling {@code release()} on it will not free the new
      * holder's rail.
      *
-     * @return the new lease, or {@code null} if the rail was free after all
+     * <p>A free rail is simply taken. One reflex does not interrupt another.
+     *
+     * @return the new lease, or {@code null} when a safety action already holds the rail
      */
     public Lease preempt(String id) {
         lock.lock();
         try {
-            if (!gate.get()) {
+            Lease free = tryAcquireOnce(Kind.SAFETY, id);
+            if (free != null) {
+                return free;
+            }
+            if (holderKind == Kind.SAFETY) {
                 return null;
             }
             Lease previous = currentLease;
             if (previous != null) {
+                previous.preemptedBy = id;
                 previous.released.set(true); // tell the old holder to stop
             }
             holderKind = Kind.SAFETY;
             holderId = id;
             heldSinceMs = System.currentTimeMillis();
-            currentLease = new Lease(this, Kind.SAFETY, id, heldSinceMs);
-            return currentLease;
+            Lease reflex = new Lease(this, Kind.SAFETY, id, heldSinceMs);
+            reflex.replaced = previous;
+            currentLease = reflex;
+            return reflex;
         } finally {
             lock.unlock();
         }

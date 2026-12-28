@@ -99,7 +99,7 @@ final class QueueLegs {
         toggleMeteorModuleByName(client, "kill-aura", true);
 
         callOnClient(client, () -> {
-            client.player.connection.sendChat("#goto " + targetPos.getX() + " " + targetPos.getY() + " " + targetPos.getZ());
+            Baritone.command(client, "#goto " + targetPos.getX() + " " + targetPos.getY() + " " + targetPos.getZ());
             return null;
         });
 
@@ -121,7 +121,7 @@ final class QueueLegs {
             }
 
             if (!killed) {
-                callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+                callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
                 // Kill phase: KillAura is still active and attacking on ticks.
                 // Also do direct attacks as fallback (in case KillAura is absent
                 // or targeting a different mob).
@@ -149,7 +149,7 @@ final class QueueLegs {
             // Disable KillAura after the hunt — don't leave it active between
             // tasks, unless it was already on before (I-126: agent_mode).
             if (!keepKillAura) toggleMeteorModuleByName(client, "kill-aura", false);
-            callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+            callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
         }
 
         JsonArray loot = new JsonArray();
@@ -284,7 +284,7 @@ final class QueueLegs {
             r.addProperty("message", "break-entity: no " + type + " within " + maxDistance + " blocks"); return r;
         }
         final BlockPos[] lastPos = { callOnClient(client, target::blockPosition) };
-        callOnClient(client, () -> { BlockPos p = lastPos[0]; client.player.connection.sendChat("#goto " + p.getX() + " " + p.getY() + " " + p.getZ()); return null; });
+        callOnClient(client, () -> { BlockPos p = lastPos[0]; Baritone.command(client, "#goto " + p.getX() + " " + p.getY() + " " + p.getZ()); return null; });
         long start = System.currentTimeMillis(); boolean broken = false; String reason = "timeout";
         try {
             while (System.currentTimeMillis() < start + attackTimeoutMs) {
@@ -293,14 +293,14 @@ final class QueueLegs {
                     if (target.isRemoved() || !target.isAlive()) return 2;
                     lastPos[0] = target.blockPosition();
                     if (Math.sqrt(target.distanceToSqr(client.player)) > 4.5) return 0;
-                    client.player.connection.sendChat("#stop");
+                    Baritone.command(client, "#stop");
                     lookAtEntity(client, target); client.gameMode.attack(client.player, target); client.player.swing(InteractionHand.MAIN_HAND);
                     return 1;
                 });
                 if (state == 2) { broken = true; reason = "broken"; break; }
             }
         } catch (InterruptedException ie) { Thread.currentThread().interrupt(); checkCancelled(); reason = "interrupted"; }
-        finally { callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; }); }
+        finally { callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; }); }
         if (!broken) broken = callOnClient(client, () -> target.isRemoved() || !target.isAlive());
         BlockPos finalPos = callOnClient(client, () -> target.isRemoved() ? lastPos[0] : target.blockPosition());
         String finalType = callOnClient(client, () -> stripNamespace(entityRegistryName(target)));
@@ -323,10 +323,10 @@ final class QueueLegs {
             r.addProperty("found", current); r.addProperty("expected", fromSimple); return r;
         }
         callOnClient(client, () -> {
-            client.player.connection.sendChat("#sel clear");
-            client.player.connection.sendChat("#sel pos1 " + x + " " + y + " " + z);
-            client.player.connection.sendChat("#sel pos2 " + x + " " + y + " " + z);
-            client.player.connection.sendChat(fromSimple.isEmpty() ? "#sel set " + toSimple: "#sel replace " + fromSimple + " " + toSimple);
+            Baritone.command(client, "#sel clear");
+            Baritone.command(client, "#sel pos1 " + x + " " + y + " " + z);
+            Baritone.command(client, "#sel pos2 " + x + " " + y + " " + z);
+            Baritone.command(client, fromSimple.isEmpty() ? "#sel set " + toSimple: "#sel replace " + fromSimple + " " + toSimple);
             return null;
         });
         long start = System.currentTimeMillis(), deadline = start + timeoutMs; boolean replaced = false;
@@ -336,7 +336,7 @@ final class QueueLegs {
                 if (callOnClient(client, () -> simpleBlockName(client.level.getBlockState(pos)).equals(toSimple))) { replaced = true; break; }
             }
         } catch (InterruptedException ie) { Thread.currentThread().interrupt(); checkCancelled(); }
-        finally { callOnClient(client, () -> { client.player.connection.sendChat("#stop"); client.player.connection.sendChat("#sel clear"); return null; }); }
+        finally { callOnClient(client, () -> { Baritone.command(client, "#stop"); Baritone.command(client, "#sel clear"); return null; }); }
         JsonObject r = new JsonObject(); r.addProperty("ok", replaced); r.addProperty("reason", replaced ? "replaced": "timeout");
         r.addProperty("from", fromSimple); r.addProperty("to", toSimple); r.add("position", posJson(pos));
         r.addProperty("durationMs", System.currentTimeMillis() - start); return r;
@@ -358,7 +358,7 @@ final class QueueLegs {
                 });
                 if (nearest == null) break;
                 BlockPos itemPos = callOnClient(client, nearest::blockPosition);
-                callOnClient(client, () -> { client.player.connection.sendChat("#goto " + itemPos.getX() + " " + itemPos.getY() + " " + itemPos.getZ()); return null; });
+                callOnClient(client, () -> { Baritone.command(client, "#goto " + itemPos.getX() + " " + itemPos.getY() + " " + itemPos.getZ()); return null; });
                 long itemDeadline = System.currentTimeMillis() + 8000L; boolean gotIt = false;
                 while (System.currentTimeMillis() < itemDeadline) {
                     Thread.sleep(500L);
@@ -368,7 +368,7 @@ final class QueueLegs {
                 if (!gotIt) break;
             }
         } catch (InterruptedException ie) { Thread.currentThread().interrupt(); checkCancelled(); }
-        finally { callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; }); }
+        finally { callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; }); }
     }
 
     /** Walk N blocks via Baritone while waits stay on the queue worker. */
@@ -377,7 +377,7 @@ final class QueueLegs {
         int dx = 0, dz = 0;
         switch (direction.toLowerCase()) { case "north": dz=-blocks; break; case "south": dz=blocks; break; case "east": dx=blocks; break; case "west": dx=-blocks; break; default: dz=-blocks; }
         BlockPos dest = origin.offset(dx, 0, dz);
-        callOnClient(client, () -> { client.player.connection.sendChat("#goto " + dest.getX() + " " + dest.getY() + " " + dest.getZ()); return null; });
+        callOnClient(client, () -> { Baritone.command(client, "#goto " + dest.getX() + " " + dest.getY() + " " + dest.getZ()); return null; });
         long deadline = System.currentTimeMillis() + timeoutMs;
         try {
             while (System.currentTimeMillis() < deadline) {
@@ -386,7 +386,7 @@ final class QueueLegs {
                 if (arrived) break;
             }
         } catch (InterruptedException ie) { Thread.currentThread().interrupt(); checkCancelled(); }
-        finally { callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; }); }
+        finally { callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; }); }
     }
 
     /**
@@ -402,7 +402,7 @@ final class QueueLegs {
         int z = requiredInt(args, "z");
         Vec3 startPos = callOnClient(client, () -> client.player.position());
         callOnClient(client, () -> {
-            client.player.connection.sendChat("#goto " + x + " " + y + " " + z);
+            Baritone.command(client, "#goto " + x + " " + y + " " + z);
             return null;
         });
         long start = System.currentTimeMillis();
@@ -489,14 +489,14 @@ final class QueueLegs {
                         reissued = true;
                         lastMoveAtMs = System.currentTimeMillis();
                         final String cmd = "#goto " + x + " " + y + " " + z;
-                        callOnClient(client, () -> { client.player.connection.sendChat(cmd); return null; });
+                        callOnClient(client, () -> { Baritone.command(client, cmd); return null; });
                     } else {
                         break; // honest concede: the goto is not executing
                     }
                 }
             }
         } catch (InterruptedException ie) { Thread.currentThread().interrupt(); checkCancelled(); }
-        finally { callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; }); }
+        finally { callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; }); }
         Vec3 endPos = callOnClient(client, () -> client.player.position());
         double moved = Math.sqrt(
                 (endPos.x - startPos.x) * (endPos.x - startPos.x)
@@ -572,7 +572,7 @@ final class QueueLegs {
         BlockPos target = found.get(0);
         String targetName = callOnClient(client, () -> simpleBlockName(client.level.getBlockState(target)));
 
-        callOnClient(client, () -> { client.player.connection.sendChat("#goto " + target.getX() + " " + target.getY() + " " + target.getZ()); return null; });
+        callOnClient(client, () -> { Baritone.command(client, "#goto " + target.getX() + " " + target.getY() + " " + target.getZ()); return null; });
         long start = System.currentTimeMillis();
         long deadline = start + 45000L;
         boolean arrived = false;
@@ -588,7 +588,7 @@ final class QueueLegs {
                 if (arrived) break;
             }
         } catch (InterruptedException ie) { Thread.currentThread().interrupt(); checkCancelled(); }
-        finally { callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; }); }
+        finally { callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; }); }
 
         boolean rightClicked = false;
         if (arrived && rightClick) {
@@ -641,7 +641,7 @@ final class QueueLegs {
             default: dx = distBlocks; dz = distBlocks; break;
         }
         BlockPos dest = origin.offset(dx, 0, dz);
-        callOnClient(client, () -> { client.player.connection.sendChat("#goto " + dest.getX() + " " + dest.getY() + " " + dest.getZ()); return null; });
+        callOnClient(client, () -> { Baritone.command(client, "#goto " + dest.getX() + " " + dest.getY() + " " + dest.getZ()); return null; });
 
         long start = System.currentTimeMillis();
         long deadline = start + maxDurationMs;
@@ -669,7 +669,7 @@ final class QueueLegs {
                 if (reached) break;
             }
         } catch (InterruptedException ie) { Thread.currentThread().interrupt(); checkCancelled(); }
-        finally { callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; }); }
+        finally { callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; }); }
 
         // chunksExplored = number of 16-block boundary crossings recorded
         chunksExplored = callOnClient(client, () -> {
@@ -743,7 +743,7 @@ final class QueueLegs {
         Entity target = targetHolder[0];
         int targetId = target.getId();
 
-        callOnClient(client, () -> { client.player.connection.sendChat("#follow " + followName); return null; });
+        callOnClient(client, () -> { Baritone.command(client, "#follow " + followName); return null; });
         long start = System.currentTimeMillis();
         long deadline = start + maxDurationMs;
         boolean inRange = false;
@@ -761,7 +761,7 @@ final class QueueLegs {
                 if (state == 1) { inRange = true; reason = "in_range"; break; }
             }
         } catch (InterruptedException ie) { Thread.currentThread().interrupt(); checkCancelled(); reason = "interrupted"; }
-        finally { callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; }); }
+        finally { callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; }); }
 
         double finalDist = callOnClient(client, () -> {
             Entity ent = client.level.getEntity(targetId);
@@ -855,7 +855,7 @@ final class QueueLegs {
                     callOnClient(client, () -> {
                         Entity ent = client.level.getEntity(threatId);
                         if (ent != null && ent.isAlive())
-                            client.player.connection.sendChat("#goto " + (int) ent.getX() + " " + (int) ent.getY() + " " + (int) ent.getZ());
+                            Baritone.command(client, "#goto " + (int) ent.getX() + " " + (int) ent.getY() + " " + (int) ent.getZ());
                         return null;
                     });
                     // Attack sub-loop: chase and hit until dead/gone or sub-deadline.
@@ -866,7 +866,7 @@ final class QueueLegs {
                             if (ent == null || ent.isRemoved() || !ent.isAlive()) return 2; // dead
                             double dist = Math.sqrt(ent.distanceToSqr(client.player));
                             if (dist <= 3.5) {
-                                client.player.connection.sendChat("#stop");
+                                Baritone.command(client, "#stop");
                                 lookAtEntity(client, ent);
                                 client.gameMode.attack(client.player, ent);
                                 client.player.swing(InteractionHand.MAIN_HAND);
@@ -877,7 +877,7 @@ final class QueueLegs {
                         if (state == 2) break;
                         Thread.sleep(state == 1 ? 500L : GUARD_POLL_INTERVAL_MS);
                     }
-                    callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+                    callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
                     attacks++;
                 } else {
                     // No threat — return to post if far.
@@ -888,9 +888,9 @@ final class QueueLegs {
                     });
                     if (atPost) {
                         returnedToPost = true;
-                        callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+                        callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
                     } else {
-                        callOnClient(client, () -> { client.player.connection.sendChat("#goto " + post.getX() + " " + post.getY() + " " + post.getZ()); return null; });
+                        callOnClient(client, () -> { Baritone.command(client, "#goto " + post.getX() + " " + post.getY() + " " + post.getZ()); return null; });
                     }
                     Thread.sleep(GUARD_POLL_INTERVAL_MS);
                 }
@@ -901,7 +901,7 @@ final class QueueLegs {
             // (same discipline as queueHuntHostile), unless it was already on
             // before this call (I-126: agent_mode / operator choice).
             if (!keepKillAura) toggleMeteorModuleByName(client, "kill-aura", false);
-            callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+            callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
         }
 
         JsonObject r = new JsonObject();
@@ -1018,7 +1018,7 @@ final class QueueLegs {
             // Dig in a straight line (north by default) at the target Y.
             BlockPos dest = origin.offset(0, targetY - origin.getY(), -length);
             callOnClient(client, () -> {
-                client.player.connection.sendChat("#goto " + dest.getX() + " " + dest.getY() + " " + dest.getZ());
+                Baritone.command(client, "#goto " + dest.getX() + " " + dest.getY() + " " + dest.getZ());
                 return null;
             });
             try {
@@ -1040,7 +1040,7 @@ final class QueueLegs {
                 Thread.currentThread().interrupt(); checkCancelled();
                 reason = "interrupted";
             } finally {
-                callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+                callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
             }
             // Count what we mined (any blocks broken along the path)
             java.util.Map<String, Integer> after = callOnClient(client, () -> inventoryCounts(client.player));
@@ -1076,7 +1076,7 @@ final class QueueLegs {
         final BlockPos mineOrigin = callOnClient(client, () -> client.player.blockPosition());
         String mineCmd = "#mine " + String.join(" ", simpleTargets);
         callOnClient(client, () -> {
-            client.player.connection.sendChat(mineCmd);
+            Baritone.command(client, mineCmd);
             return null;
         });
 
@@ -1088,6 +1088,7 @@ final class QueueLegs {
         // inventory movement (no target reached) — no_known_targets when
         // nothing was ever mined.
         long lastProgressAtMs = System.currentTimeMillis();
+        int lastTotal = totalBefore;
         try {
             while (System.currentTimeMillis() < deadline) {
                 Thread.sleep(MINE_POLL_INTERVAL_MS);
@@ -1135,7 +1136,6 @@ final class QueueLegs {
                 // ZERO diamonds held, which also blocked I-011 verification.
                 // Progress is the target's own drops only, floored at 0.
                 int targetGained = targetNow - beforeTargetTotal;
-                int totalGained = totalNow - totalBefore; // telemetry only, NOT quota
                 mined = Math.max(0, targetGained);
                 if (mined >= count) {
                     reason = "done";
@@ -1156,7 +1156,10 @@ final class QueueLegs {
                 }
                 // J3-2 concession: no inventory movement for 20s while under
                 // a deadline — Baritone found nothing reachable.
-                if (targetGained > 0 || totalGained > 0) {
+                // Compare with the last poll, not with the start: after one item the
+                // old test was true for ever and an empty vein cost the whole minute.
+                if (totalNow != lastTotal) {
+                    lastTotal = totalNow;
                     lastProgressAtMs = System.currentTimeMillis();
                 } else if (System.currentTimeMillis() - lastProgressAtMs > 20000) {
                     reason = mined > 0 ? "no_more_targets": "no_known_targets";
@@ -1167,7 +1170,7 @@ final class QueueLegs {
             Thread.currentThread().interrupt(); checkCancelled();
             reason = "interrupted";
         } finally {
-            callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+            callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
         }
 
         // Collect any dropped items near the bot.
@@ -1527,7 +1530,7 @@ final class QueueLegs {
                     BlockPos standPos = findStandableNear(client, absPos, 3);
                     BlockPos navTarget = (standPos != null) ? standPos : absPos;
                     callOnClient(client, () -> {
-                        client.player.connection.sendChat("#goto " + navTarget.getX() + " " + navTarget.getY() + " " + navTarget.getZ());
+                        Baritone.command(client, "#goto " + navTarget.getX() + " " + navTarget.getY() + " " + navTarget.getZ());
                         return null;
                     });
                     long navDeadline = System.currentTimeMillis() + 20000L;
@@ -1546,7 +1549,7 @@ final class QueueLegs {
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt(); checkCancelled();
                     }
-                    callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+                    callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
                     if (!arrived) continue; // skip this block, try next pass
                 }
 

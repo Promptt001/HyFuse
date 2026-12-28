@@ -86,6 +86,45 @@ public final class HyFuseClient implements ClientModInitializer {
         return memoryStore;
     }
 
+    /** The memory of the world the bot is in now; the shared store when it is in none. */
+    public static MemoryStore worldStore() {
+        MemoryStore store = brainStore().storeFor(currentServerId());
+        if (store != seededSkills && currentServerId() != null) {
+            for (JsonObject skill : com.hyfuse.bridge.mind.SkillBook.starters()) {
+                if (store.query("skill", skill.get("id").getAsString(), null, null, null).isEmpty()) store.upsert(skill);
+            }
+            seededSkills = store;
+        }
+        return store;
+    }
+
+    private static volatile MemoryStore seededSkills;
+
+    /** Folder for the current world's goal, deaths, history and audit files. */
+    public static java.nio.file.Path worldDir() {
+        return brainStore().worldDir(currentServerId());
+    }
+
+    private static volatile com.hyfuse.bridge.mind.Settings settings;
+
+    /** Operator settings from config/hyfuse/settings.json. */
+    public static com.hyfuse.bridge.mind.Settings settings() {
+        com.hyfuse.bridge.mind.Settings s = settings;
+        return s != null ? s : reloadSettings();
+    }
+
+    public static java.nio.file.Path settingsFile() {
+        return net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir().resolve("hyfuse/settings.json");
+    }
+
+    /** Read the file again and apply it. */
+    public static synchronized com.hyfuse.bridge.mind.Settings reloadSettings() {
+        settings = com.hyfuse.bridge.mind.Settings.load(settingsFile());
+        if (settings.problem() != null) LOGGER.warn("{}", settings.problem());
+        ToolDispatcher.rail().setAllowSafetyPreempt(settings.safetyPreempt);
+        return settings;
+    }
+
     @Override
     public void onInitializeClient() {
         // (HyFuse rebrand): read hyfuse.* system properties,
@@ -127,8 +166,11 @@ public final class HyFuseClient implements ClientModInitializer {
         // The sampler consults CHAT_BUFFER for the server's death
         // message when kill credit is absent (environmental deaths).
         EVENT_BUFFER.setChatBuffer(CHAT_BUFFER);
-        EVENT_BUFFER.register(facts ->
-                DEATH_MEMORY.record(facts.x(), facts.y(), facts.z(), facts.cause(), facts.message()));
+        EVENT_BUFFER.register(facts -> {
+            DEATH_MEMORY.open(worldDir().resolve("deaths.jsonl"));
+            DEATH_MEMORY.record(facts.x(), facts.y(), facts.z(), facts.cause(), facts.message(), facts.dimension());
+        });
+        reloadSettings();
 
         //: the reactive policy layer. The engine
         // sees every event at add-time; matched policies submit actions
@@ -137,6 +179,7 @@ public final class HyFuseClient implements ClientModInitializer {
         // queue_busy and the engine rolls its cooldown back). Seed the
         // default rows once: survival set ENABLED, aggressive DISABLED
         POLICY_ENGINE.setSink(ToolDispatcher::runPolicyAction);
+        repairPolicies();
         seedDefaultPolicies();
         EVENT_BUFFER.addEventConsumer(POLICY_ENGINE::onEvent);
 
@@ -150,7 +193,9 @@ public final class HyFuseClient implements ClientModInitializer {
                 Integer.getInteger("mcagent.port", 25581))));
         if (mcpPort > 0) {
             String mcpToken = sysProp("hyfuse.mcp.token", "mcagent.mcp.token", token).trim();
-            mcpServer = new McpHttpServer(resolvedAddress, mcpPort, dispatcher, mcpToken);
+            // A second token for an outside agent. Its calls go through the guard.
+            String agentToken = sysProp("hyfuse.agent.token", "mcagent.agent.token", "").trim();
+            mcpServer = new McpHttpServer(resolvedAddress, mcpPort, dispatcher, mcpToken, agentToken);
             mcpServer.start();
             // The HTTP server owns a non-daemon executor. Without this the JVM
             // keeps the listener alive after the client closes, and the client
@@ -163,6 +208,24 @@ public final class HyFuseClient implements ClientModInitializer {
                     mcpServer = null;
                 }
             });
+        }
+    }
+
+    /**
+     * Put right what older versions left behind. Reflect rows belong to agent_mode, which is
+     * always off after a restart, but the rows stayed and went on acting. Survival rows saved
+     * before priorities existed counted as ordinary work and could not interrupt anything.
+     */
+    static void repairPolicies() {
+        MemoryStore store = memoryStore();
+        for (JsonObject row : store.query("policy", null, null, null, null)) {
+            String id = row.get("id").getAsString();
+            if (id.startsWith("reflect:")) {
+                store.forget(id);
+            } else if (id.startsWith("survival:") && !row.has("priority")) {
+                row.addProperty("priority", "safety");
+                store.upsert(row);
+            }
         }
     }
 
@@ -212,8 +275,8 @@ public final class HyFuseClient implements ClientModInitializer {
         row.addProperty("id", id);
         row.addProperty("kind", "policy");
         // D3: survival reflexes are labelled safety so the dispatcher can tell
-        // them apart from ordinary work when the rail is busy. The label alone
-        // changes nothing — preemption still needs Q-110 to be answered.
+        // them apart from ordinary work when the rail is busy. The label lets
+        // a reflex interrupt work when settings.json has safetyPreempt on (off until the operator decides, Q-110).
         row.addProperty("priority", id.startsWith("survival:") ? "safety" : "work");
         row.addProperty("trigger", trigger);
         if (threshold != null) row.addProperty("threshold", threshold);
@@ -242,23 +305,5 @@ public final class HyFuseClient implements ClientModInitializer {
             return fallback == null ? "": fallback;
         }
         return value;
-    }
-
-    /**
-     * (HyFuse rebrand): returns the first non-blank value among
-     * {@code values}, or {@code fallback} when all are null/blank.
-     * DEPRECATED since Its (fallback-first) argument order inverted
-     * the intended precedence at every call site and caused the 1.2.18 boot
-     * NPE (returned null when the primary property was unset and every
-     * candidate blank). Use {@link #sysProp} for hyfuse / mcagent sysprop reads.
-     * Kept only for reference; no live callers remain.
-     */
-    private static String firstNonBlank(String fallback, String... values) {
-        for (String value : values) {
-            if (value != null && !value.isBlank()) {
-                return value;
-            }
-        }
-        return fallback;
     }
 }

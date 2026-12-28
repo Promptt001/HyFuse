@@ -136,6 +136,30 @@ final class StandingProcessEngine {
     private static volatile DeathProbe deathProbe;
     private static volatile MemoryResolver memoryResolver;
     private static volatile boolean loadedFromMemory = false;
+    /** The store the registry was read from. Another world has another store. */
+    private static volatile MemoryStore loadedStore;
+    private static volatile java.util.function.Supplier<String> dimensionSource = () -> "unknown";
+
+    static void setDimensionSource(java.util.function.Supplier<String> source) {
+        dimensionSource = source;
+    }
+
+    private static volatile boolean preempting;
+
+    /** A reflex needs the body: the running legs stop at their next poll. */
+    static void interruptCycle() {
+        if (cycleActiveId.isEmpty()) return;
+        preempting = true;
+        cycleInterruptRequested = true;
+    }
+
+    /** The interrupted cycle is gone; the reflex's own legs must not see its latch. */
+    static void endInterrupt() {
+        if (preempting) {
+            preempting = false;
+            cycleInterruptRequested = false;
+        }
+    }
 
     /** Injected by ToolDispatcher (idempotent, safe to call repeatedly). */
     static void wire(CycleRunner runner, DeathProbe probe, MemoryResolver resolver,
@@ -165,11 +189,13 @@ final class StandingProcessEngine {
         long stoppedAtMs;
         int cycles;
         int consecutiveFailures;
+        int cyclesWithoutChest;
         int totalItems;               // cumulative deposited items (mine-and-deposit)
         String state;                 // RUNNING/DONE/PARKED/STOPPED/INTERRUPTED
         String lastError;
         String lastMessage;
         boolean stopRequested;        // graceful-stop latch, set by standing-stop
+        final MemoryStore store;      // the world this process belongs to
         JsonObject lastCycleResult;   // last cycle's queue result (audit)
 
         ProcessState(String name, String type, JsonObject args, JsonObject stopWhen, long intervalMs) {
@@ -179,6 +205,7 @@ final class StandingProcessEngine {
             this.stopWhen = stopWhen == null ? new JsonObject() : stopWhen;
             this.intervalMs = intervalMs > 0 ? intervalMs : DEFAULT_INTERVAL_MS;
             this.state = "RUNNING";
+            this.store = memoryResolver == null ? null : memoryResolver.store();
         }
     }
 
@@ -528,10 +555,25 @@ final class StandingProcessEngine {
                 p.lastMessage += " [deposit leg failed: " + depFail + "]";
                 p.lastError = "deposit_leg_failed:" + depFail;
             }
+            if (p.cyclesWithoutChest > 0 && !capEnded) {
+                p.lastError = "no_deposit_chest";
+                p.lastMessage += " [no chest known: open one, or pass chestX, chestY and chestZ]";
+                // A few loads fit in the inventory. After that the drops are lost.
+                if (p.cyclesWithoutChest >= PARK_AFTER_CONSECUTIVE_FAILURES) p.state = "PARKED";
+            }
             evaluateStopConditions(p);
         } else {
             String reason = result != null && result.has("reason") && result.get("reason").isJsonPrimitive()
                     ? result.get("reason").getAsString(): "cycle_failed";
+            if ("queue_busy".equals(reason) || "preempted_by_safety".equals(reason)) {
+                // Somebody else needed the body. That says nothing about this process,
+                // so it neither backs off nor moves towards PARKED.
+                p.nextRunAtMs = p.lastCycleEndMs + Math.min(p.intervalMs, DEFAULT_INTERVAL_MS);
+                p.lastMessage = "cycle " + p.cycles + " put off (" + reason + ")";
+                evaluateStopConditions(p);
+                persistDefinition(p);
+                return;
+            }
             p.consecutiveFailures++;
             p.lastError = reason;
             int mult = Math.min(BACKOFF_CAP_MULTIPLIER,
@@ -731,6 +773,15 @@ final class StandingProcessEngine {
             // else nearest to player) > base POI > nearest known chest from
             // the CURRENT player position.
             JsonObject chestSpec = resolveDepositChest(p);
+            if ("unresolved".equals(chestSpec.get("source").getAsString())) {
+                // No chest is known. Mine and keep the items; walking to 0,-1,0 to fail
+                // there helped nobody.
+                p.cyclesWithoutChest++;
+                JsonArray mineOnly = new JsonArray();
+                mineOnly.add(taskSpec);
+                return mineOnly;
+            }
+            p.cyclesWithoutChest = 0;
             JsonObject gotoSpec = new JsonObject();
             gotoSpec.addProperty("tool", "goto-coords");
             JsonObject gotoArgs = new JsonObject();
@@ -842,7 +893,7 @@ final class StandingProcessEngine {
                 // anchor when present, else base POI, else first container.
                 double anchorX = 0, anchorZ = 0;
                 boolean anchored = false;
-                java.util.List<JsonObject> pois = store.query("poi", null, null, null, null);
+                java.util.List<JsonObject> pois = usable(store.query("poi", null, null, null, null));
                 for (JsonObject rec : pois) {
                     if (rec.has("id") && "base".equals(rec.getAsJsonPrimitive("id").getAsString())
                             && rec.has("position") && rec.get("position").isJsonObject()) {
@@ -854,7 +905,7 @@ final class StandingProcessEngine {
                         }
                     }
                 }
-                java.util.List<JsonObject> containers = store.query("container", null, null, null, null);
+                java.util.List<JsonObject> containers = usable(store.query("container", null, null, null, null));
                 if (!containers.isEmpty()) {
                     if (!anchored) {
                         // N13 (T-022, live 3): no base POI used to take the
@@ -972,6 +1023,14 @@ final class StandingProcessEngine {
         r.addProperty("x", 0); r.addProperty("y", -1); r.addProperty("z", 0);
         r.addProperty("source", "unresolved");
         return r;
+    }
+
+    /** Records that are in this dimension and were really seen in this world. */
+    private static List<JsonObject> usable(List<JsonObject> records) {
+        String dimension = dimensionSource.get();
+        List<JsonObject> out = new ArrayList<>();
+        for (JsonObject r : records) if (WorldSense.here(r, dimension)) out.add(r);
+        return out;
     }
 
     /** Injected by ToolDispatcher: nearest chest from the current player. */
@@ -1099,8 +1158,7 @@ final class StandingProcessEngine {
 
     /** Persist the process definition + progress (best-effort). */
     private static void persistDefinition(ProcessState p) {
-        MemoryResolver resolver = memoryResolver;
-        if (resolver == null) {
+        if (p.store == null) {
             return;
         }
         try {
@@ -1121,7 +1179,7 @@ final class StandingProcessEngine {
             def.addProperty("totalItems", p.totalItems);
             def.addProperty("consecutiveFailures", p.consecutiveFailures);
             record.add("process", def);
-            resolver.store().upsert(record);
+            p.store.upsert(record);
         } catch (Throwable ignored) {
             // Best-effort: a failed persist loses the last status update,
             // never the client (MemoryStore design point).
@@ -1130,7 +1188,27 @@ final class StandingProcessEngine {
 
     /** Load persisted definitions once; all load back as INTERRUPTED. */
     static synchronized void loadFromMemoryIfNeeded() {
-        if (loadedFromMemory || memoryResolver == null) {
+        if (memoryResolver == null) {
+            return;
+        }
+        MemoryStore now = memoryResolver.store();
+        if (loadedStore != null && loadedStore != now) {
+            // Another world. Its processes are its own; these stay saved where they belong.
+            interruptCycle();
+            synchronized (REGISTRY_LOCK) {
+                for (ProcessState p : REGISTRY.values()) {
+                    if ("RUNNING".equals(p.state)) {
+                        p.state = "INTERRUPTED";
+                        p.lastMessage = "paused: you left the world it runs in";
+                        persistDefinition(p);
+                    }
+                }
+                REGISTRY.clear();
+            }
+            loadedFromMemory = false;
+        }
+        loadedStore = now;
+        if (loadedFromMemory) {
             return;
         }
         loadedFromMemory = true;

@@ -837,7 +837,7 @@ final class ContainerTools {
             long navDeadline = System.currentTimeMillis()
                     + Math.min(DEPOSIT_REGOTO_CAP_MS, (long) (startDist * DEPOSIT_REGOTO_MS_PER_BLOCK));
             callOnClient(client, () -> {
-                client.player.connection.sendChat(
+                Baritone.command(client,
                         "#goto " + target.getX() + " " + target.getY() + " " + target.getZ());
                 return null;
             });
@@ -859,7 +859,7 @@ final class ContainerTools {
                     if (dist <= CONTAINER_REACH) break;
                 }
             }
-            callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+            callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
         }
         return dist;
     }
@@ -942,8 +942,16 @@ final class ContainerTools {
     static void recordContainerBaseline(BlockPos pos, String blockName, JsonArray contents) {
         try {
             JsonObject record = new JsonObject();
-            record.addProperty("id", "container:" + pos.getX() + "," + pos.getY() + "," + pos.getZ());
+            String dimension = com.hyfuse.bridge.sense.BrainStore.dimensionOf(Minecraft.getInstance());
+            // Two dimensions can have a chest at the same coordinates.
+            String suffix = dimension.equals("minecraft:overworld") || dimension.equals("unknown")
+                    ? "" : "@" + dimension.substring(dimension.indexOf(':') + 1);
+            record.addProperty("id", "container:" + pos.getX() + "," + pos.getY() + "," + pos.getZ() + suffix);
             record.addProperty("kind", "container");
+            record.addProperty("dimension", dimension);
+            record.addProperty("evidence", "observed");
+            record.addProperty("origin", "mod");
+            record.addProperty("savedAt", System.currentTimeMillis() / 1000L);
             JsonObject p = new JsonObject();
             p.addProperty("x", pos.getX());
             p.addProperty("y", pos.getY());
@@ -956,7 +964,7 @@ final class ContainerTools {
                 if (el.isJsonObject()) itemCount += el.getAsJsonObject().get("count").getAsInt();
             }
             record.addProperty("itemCount", itemCount);
-            HyFuseClient.memoryStore().upsert(record);
+            HyFuseClient.worldStore().upsert(record);
         } catch (Throwable t) {
             // Auto-record is best-effort; open-container results are unaffected.
         }

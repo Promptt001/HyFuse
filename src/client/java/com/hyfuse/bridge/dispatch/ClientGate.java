@@ -25,7 +25,13 @@ final class ClientGate {
                 result.completeExceptionally(t);
             }
         });
-        return result.join();
+        try {
+            return result.join();
+        } catch (java.util.concurrent.CompletionException wrapped) {
+            // Callers look for ToolException codes, so hand on the real cause.
+            if (wrapped.getCause() instanceof RuntimeException real) throw real;
+            throw wrapped;
+        }
     }
 
     /**

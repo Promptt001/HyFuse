@@ -105,6 +105,8 @@ public final class AgentMode {
             JsonObject row = new JsonObject();
             row.addProperty("id", id);
             row.addProperty("kind", "policy");
+            // Escaping and surfacing may interrupt work. Hunting is work itself.
+            row.addProperty("priority", "reflect:hostile".equals(id) ? "work" : "safety");
             row.addProperty("trigger", triggerFor(id));
             Integer threshold = thresholdFor(id);
             if (threshold != null) {

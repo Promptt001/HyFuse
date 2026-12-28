@@ -34,7 +34,32 @@ public final class HyFuseCommands {
                         reply(ctx.getSource(), com.hyfuse.bridge.agent.HyFuseCommandCore.execute("stop"));
                         return 1;
                     }))
+.then(literal("resume").executes(ctx -> {
+                        reply(ctx.getSource(), com.hyfuse.bridge.agent.HyFuseCommandCore.execute("resume"));
+                        return 1;
+                    }))
+.then(literal("answer")
+.then(argument("text", StringArgumentType.greedyString())
+                                    .executes(ctx -> {
+                                        reply(ctx.getSource(), com.hyfuse.bridge.agent.HyFuseCommandCore.execute(
+                                                "answer " + StringArgumentType.getString(ctx, "text")));
+                                        return 1;
+                                    })))
+.then(literal("confirm")
+.then(argument("yes_or_no", StringArgumentType.string())
+                                    .executes(ctx -> {
+                                        reply(ctx.getSource(), com.hyfuse.bridge.agent.HyFuseCommandCore.execute(
+                                                "confirm " + StringArgumentType.getString(ctx, "yes_or_no")));
+                                        return 1;
+                                    })))
 .then(literal("set")
+.then(literal("preempt")
+.then(argument("state", StringArgumentType.string())
+                                            .executes(ctx -> {
+                                                reply(ctx.getSource(), com.hyfuse.bridge.agent.HyFuseCommandCore.execute(
+                                                        "set preempt " + StringArgumentType.getString(ctx, "state")));
+                                                return 1;
+                                            })))
 .then(literal("api-url")
 .then(argument("url", StringArgumentType.greedyString())
                                             .executes(ctx -> {

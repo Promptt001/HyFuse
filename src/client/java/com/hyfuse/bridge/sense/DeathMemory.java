@@ -26,8 +26,10 @@ public final class DeathMemory {
         public final String cause;      // 'drowning' | 'lava' | 'fall' | 'mob' | 'unknown' | ...
         public final String message;    // server death text, or null
         public final long timestamp;    // epoch millis
+        public final String dimension;  // "unknown" for records from older versions
 
-        DeathRecord(int id, int x, int y, int z, String cause, String message, long timestamp) {
+        DeathRecord(int id, int x, int y, int z, String cause, String message, long timestamp, String dimension) {
+            this.dimension = dimension;
             this.id = id;
             this.x = x;
             this.y = y;
@@ -43,7 +45,50 @@ public final class DeathMemory {
 
     /** Record a death; drops the oldest when over capacity. Returns the record. */
     public synchronized DeathRecord record(int x, int y, int z, String cause, String message) {
-        DeathRecord record = new DeathRecord(nextId++, x, y, z, cause, message, System.currentTimeMillis());
+        return record(x, y, z, cause, message, "unknown");
+    }
+
+    /** Where this world's deaths are kept; null while no world is open. */
+    private java.nio.file.Path file;
+
+    /** Switch to a world's own death history. Cheap when nothing changed. */
+    public synchronized void open(java.nio.file.Path deathsFile) {
+        if (java.util.Objects.equals(file, deathsFile)) return;
+        file = deathsFile;
+        deaths.clear();
+        if (file == null) return;
+        for (com.google.gson.JsonObject o : com.hyfuse.bridge.mind.SafeFiles.readLines(file, MAX_DEATHS)) {
+            try {
+                deaths.addLast(new DeathRecord(nextId++, o.get("x").getAsInt(), o.get("y").getAsInt(),
+                        o.get("z").getAsInt(), o.get("cause").getAsString(),
+                        o.has("message") ? o.get("message").getAsString() : null,
+                        o.get("timestamp").getAsLong(), o.get("dimension").getAsString()));
+            } catch (RuntimeException unreadable) {
+                // one bad line must not hide the others
+            }
+        }
+    }
+
+    private void append(DeathRecord d) {
+        if (file == null) return;
+        com.google.gson.JsonObject o = new com.google.gson.JsonObject();
+        o.addProperty("x", d.x);
+        o.addProperty("y", d.y);
+        o.addProperty("z", d.z);
+        o.addProperty("dimension", d.dimension);
+        o.addProperty("cause", d.cause);
+        if (d.message != null) o.addProperty("message", d.message);
+        o.addProperty("timestamp", d.timestamp);
+        try {
+            com.hyfuse.bridge.mind.SafeFiles.appendLine(file, o);
+        } catch (java.io.IOException e) {
+            com.hyfuse.bridge.HyFuseClient.LOGGER.warn("death history not saved: {}", e.toString());
+        }
+    }
+
+    public synchronized DeathRecord record(int x, int y, int z, String cause, String message, String dimension) {
+        DeathRecord record = new DeathRecord(nextId++, x, y, z, cause, message, System.currentTimeMillis(), dimension);
+        append(record);
         deaths.addLast(record);
         while (deaths.size() > MAX_DEATHS) {
             deaths.pollFirst();
@@ -97,13 +142,13 @@ public final class DeathMemory {
         if (m.contains("drown")) return "drowning";
         if (m.contains("lava") || m.contains("magma")) return "lava";
         if (m.contains("fire") || m.contains("burned")) return "fire";
+        if (m.contains("fell out of the world") || m.contains("void")) return "void";
         if (m.contains("fell") || m.contains("hit the ground")) return "fall";
         if (m.contains("explosion") || m.contains("exploded") || m.contains("blown up")) return "explosion";
         if (m.contains("slain") || m.contains("shot") || m.contains("blasted")) return "mob";
         if (m.contains("starv")) return "starvation";
         if (m.contains("cactus") || m.contains("sweet berry")) return "hazard_block";
         if (m.contains("wither")) return "wither";
-        if (m.contains("fell out of the world") || m.contains("void")) return "void";
         return "unknown";
     }
 }

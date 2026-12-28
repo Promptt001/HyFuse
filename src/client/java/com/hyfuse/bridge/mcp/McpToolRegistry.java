@@ -37,6 +37,10 @@ public final class McpToolRegistry {
             tool.addProperty("name", name);
             tool.addProperty("description", description);
             tool.add("inputSchema", inputSchema);
+            // Hints let a client run reads without asking and ask before the rest.
+            JsonObject hints = new JsonObject();
+            hints.addProperty("readOnlyHint", com.hyfuse.bridge.dispatch.ToolDispatcher.isRead(name));
+            tool.add("annotations", hints);
             return tool;
         }
     }
@@ -847,8 +851,9 @@ public final class McpToolRegistry {
                         + "skipped once it elapses. Returns {ok, completed, skipped, total, results, reason, "
                         + "returnedToOrigin}.",
                 objectSchema(schema -> schema
-.required("tasks")
-.array("tasks", "The linear, pre-ordered task list", QUEUE_TASK_SCHEMA)
+.array("tasks", "The linear, pre-ordered task list. Needed unless `skill` is given", QUEUE_TASK_SCHEMA)
+.string("skill", "Run a saved skill in place of `tasks`, e.g. 'collect-wood'")
+.raw("params", "Values for the skill, e.g. {\"count\":16}")
 .waitObject("Optional cap on this call; omit to run to the tool's own deadline (the call always blocks)")
 .bool("returnToOrigin", "After the last task, navigate the player back to the standing point "
                                 + "captured at queue start (default true). Set false to leave the player where the last "
@@ -907,7 +912,7 @@ public final class McpToolRegistry {
                 "Get real-time game events since the last poll: damage taken, health changes, food-level changes, hostile mob spawns, "
                         + "deaths, oxygen loss, and weather changes. Poll this regularly to react to threats. Accepts "
                         + "filter:[types] to restrict by event type, and sinceVersion to drop events at-or-before a "
-                        + "stateVersion (for precise threat-polling). Poll-and-drain: reading clears the queue. No "
+                        + "stateVersion (for precise threat-polling). Each reader gets an event once; events stay for others. No "
                         + "push/subscription channel (MCP is request/response).",
                 objectSchema(schema -> schema
 .array("filter", "Only return events whose `type` is in this list (e.g. [\"entityHurt\",\"death\"])",
@@ -928,7 +933,9 @@ public final class McpToolRegistry {
                 "Upsert a record into the persistent memory store (per-server config/hyfuse_memory_<server>.json "
                         + "when connected to a server, else the global config/hyfuse_memory.json; survives restarts). Record = flat JSON {id, kind, position?, note?, "
                         + "...extras} keyed by `id` (last-writer-wins). Suggested kinds: poi (base, chest, "
-                        + "furnace), mob (identity + doNotAttack), container (auto-maintained on open), note. "
+                        + "furnace), mob (identity + doNotAttack), container (auto-maintained on open), note, "
+                        + "lesson (one rule learned from a failure; it is used after a later goal succeeds), "
+                        + "skill (tasks + params + check). "
                         + "`position` is {x,y,z} and enables position queries in memory-read. Note capped 4096 "
                         + "chars, 512 records max.",
                 objectSchema(schema -> schema
@@ -1061,7 +1068,8 @@ public final class McpToolRegistry {
                 "Read-only telemetry of the currently running queue or composite operation: kind (enqueue-tasks or a "
                         + "standalone composite like mine-blocks), start time, last-progress timestamp, elapsed ms, "
                         + "and queue detail (current task index/tool, total tasks). Returns {active:false} when idle.",
-                objectSchema(schema -> { }));
+                objectSchema(schema -> schema
+.string("operationId", "Read the result of one earlier call that answered still_running")));
 
         // ── (agent-mode increment 1): user-only loop lifecycle ──
         register("agent-start",
@@ -1114,9 +1122,21 @@ public final class McpToolRegistry {
     }
 
     /** {"tools":[...]} JSON-RPC result body for tools/list. */
+    /** The short list: what the embedded loop has, and the way to talk to people. */
+    public static Collection<Tool> leanTools() {
+        java.util.Set<String> names = new java.util.HashSet<>(com.hyfuse.bridge.agent.AgentLoop.toolNames());
+        names.addAll(java.util.Set.of("get-current-action", "read-chat", "send-chat", "find-ore-veins",
+                "standing-stop", "get-playbook"));
+        return TOOLS.values().stream().filter(t -> names.contains(t.name())).toList();
+    }
+
     public static JsonObject toolsListResult() {
+        return toolsListResult(false);
+    }
+
+    public static JsonObject toolsListResult(boolean lean) {
         JsonArray tools = new JsonArray();
-        for (Tool tool : TOOLS.values()) {
+        for (Tool tool : lean ? leanTools() : TOOLS.values()) {
             tools.add(tool.toJson());
         }
         JsonObject result = new JsonObject();

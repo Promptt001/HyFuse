@@ -10,6 +10,8 @@ import com.google.gson.JsonObject;
 import com.hyfuse.bridge.HyFuseClient;
 import com.hyfuse.bridge.agent.AgentLoop;
 import com.hyfuse.bridge.chat.ChatBuffer;
+import com.hyfuse.bridge.mind.ActionGuard;
+import com.hyfuse.bridge.mind.Driver;
 import com.hyfuse.bridge.sense.MemoryStore;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
@@ -235,8 +237,98 @@ public final class ToolDispatcher {
     // supervisor, WORKER_LANE composites run on the single queue executor,
     // everything else runs on the caller's thread (fast, client-thread-free).
     // Lane membership is audited by LaneRoutingTest.
+    /** A call made by a person. */
     public CompletableFuture<JsonObject> dispatch(String tool, JsonObject args) {
+        return dispatch(Driver.OPERATOR, tool, args);
+    }
+
+    /**
+     * How long an unattended driver waits for the rail before it is told QUEUE_BUSY. A
+     * standing cycle or a reflex usually ends within this time.
+     */
+    private static final long RAIL_WAIT_MS = 12_000L;
+
+    /** Reads are not written to the audit file; there are too many and they change nothing. */
+    private static final java.util.Set<String> READS = java.util.Set.of("get-events", "read-chat",
+            "get-agent-snapshot", "get-current-action", "get-capabilities", "get-playbook", "get-last-death",
+            "journal-read", "memory-read", "policy-read", "standing-status", "agent-status", "list-inventory",
+            "find-item", "find-blocks", "get-blocks", "get-block-info", "get-block-light", "get-weather",
+            "get-world-time", "detect-gamemode", "find-entity", "scan-nearby-entities", "scan-area",
+            "scan-volume", "find-ore-veins", "resolve-material", "can-craft", "raycast-look",
+            "find-safe-location", "list-meteor-modules");
+
+    /** True for tools that only look. */
+    public static boolean isRead(String tool) {
+        return READS.contains(tool);
+    }
+
+    /**
+     * Run one tool for one driver. The guard judges unattended drivers first, and every
+     * action that is not a plain read is written to the world's audit.jsonl.
+     */
+    public CompletableFuture<JsonObject> dispatch(Driver driver, String tool, JsonObject args) {
         Minecraft client = Minecraft.getInstance();
+        JsonObject given = args == null ? new JsonObject() : args;
+        long started = System.currentTimeMillis();
+        CompletableFuture<JsonObject> future;
+        if (driver == Driver.AGENT && WORKER_LANE.contains(tool)
+                && com.hyfuse.bridge.agent.GoalSession.isRunning()) {
+            // Two minds on one body undo each other's work.
+            future = CompletableFuture.failedFuture(new ToolException("GOAL_ACTIVE",
+                    "The embedded agent is working on a goal. Wait for it, or ask the operator to stop it."));
+        } else {
+            JsonObject refused = guard(client, driver, tool, given);
+            future = refused != null ? CompletableFuture.completedFuture(refused)
+                    : route(driver, client, tool, given);
+        }
+        if (!READS.contains(tool)) {
+            future.whenComplete((r, e) -> audit(driver, tool, given, r, e, started));
+        }
+        return future;
+    }
+
+    private static JsonObject guard(Minecraft client, Driver driver, String tool, JsonObject args) {
+        if (!driver.unattended() || READS.contains(tool)) return null;
+        String reason = ActionGuard.check(driver, tool, args, WorldSense.scene(client), HyFuseClient.settings());
+        return reason == null ? null : ActionGuard.refusal(tool, reason);
+    }
+
+    private static final java.util.concurrent.ExecutorService AUDIT_EXECUTOR =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "hyfuse-audit");
+                t.setDaemon(true);
+                return t;
+            });
+
+    private static void audit(Driver driver, String tool, JsonObject args, JsonObject result,
+                              Throwable error, long started) {
+        JsonObject line = new JsonObject();
+        line.addProperty("at", started);
+        line.addProperty("ms", System.currentTimeMillis() - started);
+        line.addProperty("driver", driver.name().toLowerCase(java.util.Locale.ROOT));
+        line.addProperty("tool", tool);
+        String text = args.toString();
+        line.addProperty("args", text.length() > 400 ? text.substring(0, 400) + "..." : text);
+        if (error != null) {
+            Throwable c = error.getCause() != null && !(error instanceof ToolException) ? error.getCause() : error;
+            line.addProperty("ok", false);
+            line.addProperty("reason", c instanceof ToolException te ? te.code() : c.getClass().getSimpleName());
+        } else if (result != null) {
+            line.addProperty("ok", !result.has("ok") || !result.get("ok").isJsonPrimitive()
+                    || result.get("ok").getAsBoolean());
+            if (result.has("reason") && result.get("reason").isJsonPrimitive()) line.add("reason", result.get("reason"));
+        }
+        java.nio.file.Path file = HyFuseClient.worldDir().resolve("audit.jsonl");
+        AUDIT_EXECUTOR.execute(() -> {
+            try {
+                com.hyfuse.bridge.mind.SafeFiles.appendRotating(file, line, 8L << 20);
+            } catch (java.io.IOException e) {
+                LOGGER.warn("audit line not written: {}", e.toString());
+            }
+        });
+    }
+
+    private CompletableFuture<JsonObject> route(Driver driver, Minecraft client, String tool, JsonObject args) {
         CompletableFuture<JsonObject> future = new CompletableFuture<>();
 
         // Execution lanes (I-001/I-002/I-009 static revision). A handler that
@@ -250,6 +342,7 @@ public final class ToolDispatcher {
         boolean isQueueTool = "enqueue-tasks".equals(tool);
         if (STANDING_LANE.contains(tool)) {
             STANDING_STOP_EXECUTOR.execute(() -> {
+                Driver.enter(driver);
                 try {
                     callOnClient(client, () -> {
                         if (client.player == null || client.level == null) {
@@ -269,18 +362,27 @@ public final class ToolDispatcher {
             return future;
         }
         if (WORKER_LANE.contains(tool)) {
-            RailLease.Lease lease = RAIL.tryAcquire(RailLease.Kind.WORK, tool);
+            // Never wait on the client thread. A person gets an answer at once.
+            long wait = driver.unattended() && !client.isSameThread() ? RAIL_WAIT_MS : 0L;
+            RailLease.Lease lease = RAIL.acquire(RailLease.Kind.WORK, tool, wait);
             if (lease == null) {
-                future.completeExceptionally(new ToolException("QUEUE_BUSY", "Another queue or composite task is already running"));
+                future.completeExceptionally(new ToolException("QUEUE_BUSY",
+                        "Another queue or composite task is already running (" + RAIL.describe() + ")"));
                 return future;
             }
+            CLAIMS.put(future, lease);
+            future.whenComplete((r, e) -> CLAIMS.remove(future));
             QUEUE_EXECUTOR.execute(() -> {
                 // I-004: a new worker task clears any stale cancel request and
                 // registers its thread so cancelCurrent() can interrupt it.
+                Driver.enter(driver);
+                HELD.set(lease);
                 CANCEL_REQUESTED.set(false);
                 currentWorkerThread = Thread.currentThread();
+                String op = null;
                 try {
-                    QueueTelemetry.begin(tool);
+                    checkCancelled(); // a reflex may have taken the rail while this waited in line
+                    op = QueueTelemetry.begin(tool);
                     callOnClient(client, () -> {
                         if (client.player == null || client.level == null) {
                             throw new ToolException("CLIENT_NOT_READY", "Join a world before calling client tools");
@@ -304,21 +406,24 @@ public final class ToolDispatcher {
                     // 29.6s after its result returned (op-263, heartbeats
                     // advancing post-result). Same-lane queue_busy
                     // evaluations also raced the still-active slot.
-                    currentWorkerThread = null;
-                    QueueTelemetry.end();
+                    leaveRail();
+                    QueueTelemetry.end(op);
                     lease.release();
                     future.complete(outcome);
                 } catch (Throwable error) {
-                    currentWorkerThread = null;
-                    QueueTelemetry.end();
+                    leaveRail();
+                    QueueTelemetry.end(op);
+                    String by = lease.preemptedBy();
                     lease.release();
-                    future.completeExceptionally(error);
+                    if (by != null) future.complete(preempted(tool, by));
+                    else future.completeExceptionally(error);
                 }
             });
             return future;
         }
 
         client.execute(() -> {
+            Driver before = Driver.enter(driver);
             try {
                 if (client.player == null || client.level == null) {
                     throw new ToolException("CLIENT_NOT_READY", "Join a world before calling client tools");
@@ -330,9 +435,44 @@ public final class ToolDispatcher {
                 future.complete(handler.handle(client, args));
             } catch (Throwable error) {
                 future.completeExceptionally(error);
+            } finally {
+                Driver.enter(before);
             }
         });
         return future;
+    }
+
+    private static final Map<CompletableFuture<JsonObject>, RailLease.Lease> CLAIMS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Cancel one call, and only when it is the one that holds the rail. */
+    public void cancel(CompletableFuture<JsonObject> call) {
+        RailLease.Lease claim = call == null ? null : CLAIMS.get(call);
+        if (claim != null && RAIL.isHeldBy(claim)) cancelCurrent();
+    }
+
+    /** The answer for a client whose wait ended before the action did. */
+    public static JsonObject keepRunning(String tool, CompletableFuture<JsonObject> call, long waitedMs) {
+        String id = SenseTools.OPERATIONS.add(tool, call);
+        return com.hyfuse.bridge.mind.OperationLog.stillRunning(id, tool, waitedMs);
+    }
+
+    /** Give up this thread's claim, but never a claim that a reflex has taken over. */
+    private static void leaveRail() {
+        HELD.remove();
+        if (currentWorkerThread == Thread.currentThread()) currentWorkerThread = null;
+    }
+
+    /** What the interrupted caller is told. */
+    static JsonObject preempted(String tool, String by) {
+        JsonObject r = new JsonObject();
+        r.addProperty("ok", false);
+        r.addProperty("reason", "preempted_by_safety");
+        r.addProperty("tool", tool);
+        r.addProperty("by", by);
+        r.addProperty("message", "A survival reflex (" + by + ") stopped this action part way. What it already did"
+                + " is done. Check the bot's state, then call the action again for what is left.");
+        return r;
     }
     /**
      * Tools whose handlers wait (Thread.sleep, poll loops, futures). They run
@@ -550,8 +690,13 @@ public final class ToolDispatcher {
         // it does, the preempted worker is asked to stop rather than killed.
         boolean safety = "safety".equalsIgnoreCase(action.priority());
         RailLease.Lease queueLease;
-        if (safety && RAIL.allowSafetyPreempt()) {
+        RailLease.Lease interrupted = null;
+        Thread interruptedWorker = null;
+        if (safety && RAIL.allowSafetyPreempt()
+                && WorldSense.urgent(client, action.tool(), HyFuseClient.settings().criticalFood)) {
+            interruptedWorker = currentWorkerThread;
             queueLease = RAIL.preempt("policy:" + action.policyId());
+            interrupted = queueLease == null ? null : queueLease.replaced();
         } else {
             queueLease = RAIL.tryAcquire(
                     safety ? RailLease.Kind.SAFETY : RailLease.Kind.WORK,
@@ -566,7 +711,31 @@ public final class ToolDispatcher {
             future.complete(r);
             return future;
         }
-        QUEUE_EXECUTOR.execute(() -> {
+        final RailLease.Lease stopped = interrupted;
+        if (stopped != null) {
+            // The running action notices at its next wait: a worker by interrupt, a
+            // standing cycle by its own latch.
+            StandingProcessEngine.interruptCycle();
+            if (interruptedWorker != null) interruptedWorker.interrupt();
+        }
+        // The interrupted action may still hold the queue thread, so reflexes have their own.
+        java.util.concurrent.ExecutorService lane = safety ? REFLEX_EXECUTOR : QUEUE_EXECUTOR;
+        lane.execute(() -> {
+            Driver.enter(Driver.REFLEX);
+            HELD.set(queueLease);
+            if (stopped != null) {
+                try {
+                    // Its clean-up sends #stop. Let that go first, or it would stop the reflex.
+                    if (stopped.awaitExit(PREEMPT_WAIT_MS)) {
+                        StandingProcessEngine.endInterrupt();
+                    } else {
+                        LOGGER.warn("{} did not stop within {} ms; the reflex starts anyway",
+                                stopped.id(), PREEMPT_WAIT_MS);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             // I-122: a policy action owns the rail like any worker task —
             // clear stale cancel requests and register the thread so
             // cancel-current-action can interrupt it.
@@ -574,8 +743,9 @@ public final class ToolDispatcher {
             currentWorkerThread = Thread.currentThread();
             JsonObject result = null;
             Throwable failure = null;
+            String op = null;
             try {
-                QueueTelemetry.begin("policy:" + action.tool());
+                op = QueueTelemetry.begin("policy:" + action.tool());
                 callOnClient(client, () -> {
                     if (client.player == null || client.level == null) {
                         throw new ToolException("CLIENT_NOT_READY",
@@ -600,8 +770,9 @@ public final class ToolDispatcher {
             } finally {
                 // I-133: tear down BEFORE completing (the N11 order used by
                 // dispatch()) so a follow-up call never sees a stale rail.
-                currentWorkerThread = null;
-                QueueTelemetry.end();
+                if (currentWorkerThread == Thread.currentThread()) currentWorkerThread = null;
+                HELD.remove();
+                QueueTelemetry.end(op);
                 queueLease.release();
             }
             if (failure != null) {
@@ -631,6 +802,16 @@ public final class ToolDispatcher {
                 t.setDaemon(true);
                 return t;
             });
+    /** How long a reflex waits for the action it interrupted to stop. */
+    private static final long PREEMPT_WAIT_MS = 1500L;
+    private static final java.util.concurrent.ExecutorService REFLEX_EXECUTOR =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "hyfuse-reflex");
+                t.setDaemon(true);
+                return t;
+            });
+    /** The lease that this thread is working under, so a stop reaches only its own action. */
+    private static final ThreadLocal<RailLease.Lease> HELD = new ThreadLocal<>();
     private static final java.util.concurrent.atomic.AtomicBoolean QUEUE_ACTIVE =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     // I-149: the lease adds holder identity and a bounded wait on top of the
@@ -664,12 +845,14 @@ public final class ToolDispatcher {
             CANCEL_REQUESTED.set(true);
             Thread worker = currentWorkerThread;
             if (worker != null) worker.interrupt();
+            // A standing cycle has no registered thread; its legs watch this latch.
+            StandingProcessEngine.interruptCycle();
         }
         try {
             callOnClient(Minecraft.getInstance(), () -> {
                 Minecraft c = Minecraft.getInstance();
                 if (c.player != null && c.player.connection != null) {
-                    c.player.connection.sendChat("#stop");
+                    Baritone.command(c, "#stop");
                 }
                 return null;
             });
@@ -683,6 +866,10 @@ public final class ToolDispatcher {
      * boundaries inside worker loops.
      */
     static void checkCancelled() {
+        RailLease.Lease mine = HELD.get();
+        if (mine != null && mine.preemptedBy() != null) {
+            throw new ToolException("PREEMPTED", "Stopped by a survival reflex (" + mine.preemptedBy() + ")");
+        }
         if (CANCEL_REQUESTED.get()) {
             throw new ToolException("CANCELLED", "Cancelled by request (cancel-current-action or notifications/cancelled)");
         }
@@ -693,6 +880,7 @@ public final class ToolDispatcher {
      * handler via dispatchQueueTask. Optional returnToOrigin navigates back.
      */
     private static JsonObject enqueueTasks(Minecraft client, JsonObject args) {
+        if (args.has("skill")) return runSkill(client, args);
         long startTime = System.currentTimeMillis();
         JsonElement tasksEl = args.get("tasks");
         if (tasksEl == null || !tasksEl.isJsonArray()) {
@@ -802,7 +990,7 @@ public final class ToolDispatcher {
                 checkCancelled(); // I-004: stop before starting a new sub-task
                 childResult = dispatchQueueTask(client, tool, childArgs);
             } catch (ToolException te) {
-                if ("CANCELLED".equals(te.code())) {
+                if ("CANCELLED".equals(te.code()) || "PREEMPTED".equals(te.code())) {
                     // I-004: cooperative cancellation — mark the rest of the
                     // queue cancelled (not failed/skipped) and stop.
                     cancelled = true;
@@ -849,6 +1037,7 @@ public final class ToolDispatcher {
         // for at maxMs; post-cap navigation only re-inflates the response
         // latency (the +3s-class overhead observed on both live trials).
         boolean waitElapsed = waitDeadline > 0L && System.currentTimeMillis() > waitDeadline;
+        if (cancelled) returnToOrigin = false; // stopped means stopped, not a 45 s walk
         if (returnToOrigin && !waitElapsed) {
             try {
                 returnedToOrigin = returnPlayerTo(client, origin, QUEUE_RETURN_ORIGIN_TIMEOUT_MS);
@@ -859,6 +1048,8 @@ public final class ToolDispatcher {
 
         boolean allOk = completed > 0 && !aborted && !cancelled && allResultsOk(results);
         String reason = cancelled ? "cancelled": (aborted ? "aborted": (allOk ? "done": "partial"));
+        RailLease.Lease mine = HELD.get();
+        if (mine != null && mine.preemptedBy() != null) reason = "preempted_by_safety";
         JsonObject result = new JsonObject();
         result.addProperty("ok", allOk);
         result.addProperty("completed", completed);
@@ -876,8 +1067,51 @@ public final class ToolDispatcher {
                 + (returnToOrigin ? (returnedToOrigin ? ", returned to origin": ", return-to-origin incomplete"): ""));
         return result;
     }
+    /** Tools a task list, and so a skill, can run. */
+    static java.util.Set<String> queueTools() {
+        return QUEUE_SUPPORTED_TOOLS;
+    }
+
+    /**
+     * enqueue-tasks {"skill": name, "params": {...}}: run a saved task list and let the game
+     * decide whether it worked. A skill becomes trusted only through these results.
+     */
+    private static JsonObject runSkill(Minecraft client, JsonObject args) {
+        String id = com.hyfuse.bridge.mind.SkillBook.id(args.get("skill").getAsString());
+        com.hyfuse.bridge.sense.MemoryStore store = HyFuseClient.worldStore();
+        java.util.List<JsonObject> found = store.query("skill", id, null, null, null);
+        if (found.isEmpty()) throw new ToolException("UNKNOWN_SKILL", "No skill named '" + args.get("skill").getAsString() + "'");
+        JsonObject skill = found.get(0);
+        JsonObject params = args.has("params") && args.get("params").isJsonObject()
+                ? args.getAsJsonObject("params") : new JsonObject();
+        JsonObject list = args.deepCopy();
+        list.remove("skill");
+        list.remove("params");
+        try {
+            list.add("tasks", com.hyfuse.bridge.mind.SkillBook.expand(skill, params));
+        } catch (IllegalArgumentException missing) {
+            throw new ToolException("INVALID_ARGUMENT", missing.getMessage());
+        }
+        com.hyfuse.bridge.mind.WorldFacts before = WorldSense.facts(client);
+        JsonObject result = enqueueTasks(client, list);
+        result.add("tasks", list.get("tasks"));
+        // An interrupted run proves nothing either way.
+        if (result.get("cancelled").getAsBoolean()) return result;
+        com.hyfuse.bridge.mind.WorldFacts after = WorldSense.facts(client);
+        boolean worked = com.hyfuse.bridge.mind.SkillBook.passed(skill, params, before, after, result);
+        com.hyfuse.bridge.mind.SkillBook.record(skill, worked, after);
+        store.upsert(skill);
+        result.addProperty("skill", id);
+        result.addProperty("skillWorked", worked);
+        result.addProperty("skillStatus", skill.get("status").getAsString());
+        return result;
+    }
+
     /** Dispatch a single queue task by tool name to its handler. */
     private static JsonObject dispatchQueueTask(Minecraft client, String tool, JsonObject childArgs) {
+        // Judged again here: "$name.field" references have their real values only now.
+        JsonObject refused = guard(client, Driver.current(), tool, childArgs);
+        if (refused != null) return refused;
         switch (tool) {
             case "get-to-block": return queueGetToBlock(client, childArgs);
             case "explore": return queueExplore(client, childArgs);
@@ -889,7 +1123,8 @@ public final class ToolDispatcher {
             case "drop-items": return queueDropItems(client, childArgs);
             case "break-entity": return queueBreakEntity(client, childArgs);
             case "replace-blocks": return queueReplaceBlocks(client, childArgs);
-            case "place-block": return callOnClient(client, () -> placeBlock(client, childArgs));
+            // placeBlock waits for the server. On the client thread that wait froze the game.
+            case "place-block": return placeBlock(client, childArgs);
             case "craft-item": return queueCraftItem(client, childArgs);
             case "smelt-item": return queueSmeltItem(client, childArgs);
             // Reachable from standing-process cycles.
@@ -981,7 +1216,7 @@ public final class ToolDispatcher {
     /** Navigate the player back to origin without blocking the client thread. */
     private static boolean returnPlayerTo(Minecraft client, BlockPos origin, long timeoutMs) {
         callOnClient(client, () -> {
-            client.player.connection.sendChat("#goto " + origin.getX() + " " + origin.getY() + " " + origin.getZ());
+            Baritone.command(client, "#goto " + origin.getX() + " " + origin.getY() + " " + origin.getZ());
             return null;
         });
         long deadline = System.currentTimeMillis() + timeoutMs;
@@ -1001,7 +1236,7 @@ public final class ToolDispatcher {
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt(); checkCancelled();
         } finally {
-            callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+            callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
         }
         return arrived;
     }
@@ -1029,7 +1264,7 @@ public final class ToolDispatcher {
             out.addProperty("message", "A goal session is running; agent-stop (or /hyfuse stop) first.");
             return out;
         }
-        if (!AgentLoop.start()) {
+        if (!AgentLoop.startFresh()) {
             out.addProperty("ok", false);
             out.addProperty("reason", "agent_busy");
             out.addProperty("message", "An agent loop is already running. agent-status for "
@@ -1043,13 +1278,15 @@ public final class ToolDispatcher {
         String apiKey = cfg.has("apiKey") ? cfg.get("apiKey").getAsString(): "";
         boolean systemRole = !cfg.has("systemRole") || cfg.get("systemRole").getAsBoolean();
         JsonObject snapshot = getAgentSnapshot(client, new JsonObject());
-        String playbook = HyFuseClient.brainStore().readPlaybook();
+        String playbook = HyFuseClient.brainStore().readLoopPlaybook();
         AGENT_EXECUTOR.execute(() -> {
             AgentLoop loop = new AgentLoop(
                     (name, a) -> dispatchRef(name, a),
                     new AgentLoop.HttpTransport(url, apiKey));
             loop.setModel(model);
             loop.setSystemRole(systemRole); // I-105
+            loop.setToolWaitMs(cfg.has("toolWaitMs") ? cfg.get("toolWaitMs").getAsLong() : 0L);
+            if (cfg.has("contextWindow")) loop.setContextWindow(cfg.get("contextWindow").getAsInt());
             try {
                 if (goal != null && !goal.isBlank()) {
                     loop.run(maxIter, snapshot, playbook, goal);
@@ -1066,7 +1303,9 @@ public final class ToolDispatcher {
         return out;
     }
     private static JsonObject agentStop(Minecraft client, JsonObject args) {
-        AgentLoop.requestStop();
+        // Only a running loop is told to stop. With nothing running, the stop used to wait
+        // and end the next session before it began.
+        if (AgentLoop.isActive()) AgentLoop.requestStop();
         // I-102 (CHE): also end the goal session, or its supervisor starts
         // the next of its 5 sessions right after this one stops.
         com.hyfuse.bridge.agent.GoalSession.requestStop();
@@ -1125,12 +1364,19 @@ public final class ToolDispatcher {
             out.addProperty("message", "A goal text is required: /hyfuse set goal <text> or arg goal");
             return out;
         }
-        return com.hyfuse.bridge.agent.GoalSession.start(
-                client, goal, () -> (a, b) -> DISPATCHER.dispatch(a, b));
+        return com.hyfuse.bridge.agent.GoalSession.start(client, goal, () -> ToolDispatcher::dispatchRef);
+    }
+    /** /hyfuse resume and /hyfuse answer. */
+    public static JsonObject agentGoalResume(Minecraft client, String answer) {
+        return com.hyfuse.bridge.agent.GoalSession.resume(client, answer, () -> ToolDispatcher::dispatchRef);
+    }
+    /** /hyfuse confirm yes|no. */
+    public static JsonObject agentGoalConfirm(Minecraft client, boolean yes) {
+        return com.hyfuse.bridge.agent.GoalSession.confirm(client, yes, () -> ToolDispatcher::dispatchRef);
     }
     /** Public wrapper for the goal session's snapshot read. */
     public static JsonObject getAgentSnapshotPublic(Minecraft client) {
-        return getAgentSnapshot(client, new JsonObject());
+        return callOnClient(client, () -> getAgentSnapshot(client, new JsonObject()));
     }
     /** Public wrapper for AgentMode's KillAura toggle (Meteor-optional). */
     public static boolean toggleMeteorModuleByNamePublic(Minecraft client, String module, boolean enable) {
@@ -1178,11 +1424,13 @@ public final class ToolDispatcher {
         try {
             out.add("statusJson", JsonParser.parseString(AgentLoop.status()).getAsJsonObject());
         } catch (Exception ignored) { }
+        JsonObject goal = com.hyfuse.bridge.agent.GoalSession.statusJson();
+        if (goal != null) out.add("goal", goal);
         return out;
     }
     /** Queue-rail dispatch used by the agent loop (instance dispatch()). */
     private static CompletableFuture<JsonObject> dispatchRef(String name, JsonObject args) {
-        return DISPATCHER.dispatch(name, args);
+        return DISPATCHER.dispatch(Driver.LOOP, name, args);
     }
     private static final java.util.concurrent.ExecutorService AGENT_EXECUTOR =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
@@ -1205,7 +1453,7 @@ public final class ToolDispatcher {
                 (tasks, name, type) -> runStandingCycle(client, tasks, name, type),
                 () -> callOnClient(client, () -> client.player == null
                         || client.player.isDeadOrDying()),
-                () -> HyFuseClient.memoryStore(),
+                () -> HyFuseClient.worldStore(),
                 // Defect 1: nearest-container lookup from the CURRENT
                 // player position (client-thread scan; last-resort tier).
                 p -> callOnClient(client, () -> {
@@ -1243,6 +1491,7 @@ public final class ToolDispatcher {
                     }
                     return best == null ? null : new int[]{best.getX(), best.getY(), best.getZ()};
                 }));
+        StandingProcessEngine.setDimensionSource(() -> com.hyfuse.bridge.sense.BrainStore.dimensionOf(client));
     }
     /**
      * Run one standing-process cycle through the enqueue rail. The engine's
@@ -1254,8 +1503,7 @@ public final class ToolDispatcher {
      */
     private static JsonObject runStandingCycle(Minecraft client, JsonArray tasks,
                                                String processName, String processType) {
-        QueueTelemetry.begin("standing:" + processName + ":" + processType);
-        try {
+        {
             RailLease.Lease cycleLease = RAIL.tryAcquire(RailLease.Kind.WORK,
                     "standing:" + processName);
             if (cycleLease == null) {
@@ -1265,6 +1513,11 @@ public final class ToolDispatcher {
                 r.addProperty("message", "standing cycle deferred: queue busy");
                 return r;
             }
+            // After the lease, or a deferred cycle would overwrite the record of the
+            // action that is really running.
+            String op = QueueTelemetry.begin("standing:" + processName + ":" + processType);
+            HELD.set(cycleLease);
+            Driver.enter(Driver.ROUTINE);
             // I-122: a fresh cycle starts with no stale cancel request. The
             // supervisor thread is deliberately NOT registered for
             // interrupts (it is a long-lived single task; an interrupt flag
@@ -1272,12 +1525,19 @@ public final class ToolDispatcher {
             // still land via checkCancelled() at leg boundaries.
             CANCEL_REQUESTED.set(false);
             try {
-                return runQueueTaskList(client, tasks, false);
+                JsonObject outcome = runQueueTaskList(client, tasks, false);
+                String by = cycleLease.preemptedBy();
+                if (by != null) {
+                    outcome.addProperty("ok", false);
+                    outcome.addProperty("reason", "preempted_by_safety");
+                    outcome.addProperty("by", by);
+                }
+                return outcome;
             } finally {
+                HELD.remove();
+                QueueTelemetry.end(op);
                 cycleLease.release();
             }
-        } finally {
-            QueueTelemetry.end();
         }
     }
     /**
@@ -1358,7 +1618,7 @@ public final class ToolDispatcher {
                 checkCancelled(); // I-004: stop before starting a new sub-task
                 childResult = dispatchQueueTask(client, tool, childArgs);
             } catch (ToolException te) {
-                if ("CANCELLED".equals(te.code())) {
+                if ("CANCELLED".equals(te.code()) || "PREEMPTED".equals(te.code())) {
                     // I-004: cooperative cancellation — mark the remaining legs
                     // cancelled (not failed/skipped) and stop the cycle.
                     cancelled = true;

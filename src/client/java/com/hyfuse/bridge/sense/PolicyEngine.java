@@ -180,11 +180,14 @@ public final class PolicyEngine {
                 if ("death".equals(event.type)) {
                     long cooldown = longOf(row, "cooldownMs", DEATH_COOLDOWN_MS);
                     long until = now + cooldown;
-                    Long existing = cooldownUntil.putIfAbsent(id, until);
+                    Long existing = cooldownUntil.get(id);
                     if (existing != null && now < existing) {
                         auditSkip(event.type, id, "cooldown");
                         continue;
                     }
+                    // Replace an expired entry. putIfAbsent kept the first one for ever, so
+                    // a cooldown worked once and then never again.
+                    cooldownUntil.put(id, until);
                     String action = stringOf(row, "action");
                     if (action == null) {
                         // Audit-only death policy (the seed default): record
@@ -229,11 +232,14 @@ public final class PolicyEngine {
 
                 long cooldown = longOf(row, "cooldownMs", DEFAULT_COOLDOWN_MS);
                 long until = now + cooldown;
-                Long existing = cooldownUntil.putIfAbsent(id, until);
+                Long existing = cooldownUntil.get(id);
                 if (existing != null && now < existing) {
                     auditSkip(event.type, id, "cooldown");
                     continue;
                 }
+                // Replace an expired entry. putIfAbsent kept the first one for ever, so
+                // a cooldown worked once and then never again.
+                cooldownUntil.put(id, until);
                 String action = stringOf(row, "action");
                 if (action == null) {
                     auditSkip(event.type, id, "no_action");
@@ -278,6 +284,10 @@ public final class PolicyEngine {
                     && res.get("ok").getAsBoolean();
             String reason = res.has("reason") && res.get("reason").isJsonPrimitive()
                     ? res.get("reason").getAsString(): (ok ? "done": "failed");
+            if ("escape-water".equals(action) && !ok && !"queue_busy".equals(reason)) {
+                // Still under water. A full cooldown is longer than the air lasts.
+                cooldownUntil.put(id, System.currentTimeMillis() + 4000L);
+            }
             if ("queue_busy".equals(reason)) {
                 // The action never ran — un-mute the policy.
                 cooldownUntil.remove(id, cooldownUntilValue);

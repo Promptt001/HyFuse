@@ -73,7 +73,7 @@ final class SenseTools {
         // T4.2 presence keys — runtime mod presence (not feature flags),
         // consulted by AgentLoop's Ring-2 gating (docs/AGENT_TOOLSET.md).
         caps.addProperty("meteorPresent", classExists("meteordevelopment.meteorclient.systems.Systems"));
-        caps.addProperty("baritonePresent", classExists("baritone.api.BaritoneAPI"));
+        caps.addProperty("baritonePresent", Baritone.present());
 
         // T5.3-LIVE#2 §19.6.2 #4: surface whether Meteor's AutoTool module is
         // ACTIVE — it swaps the held slot every tick and breaks dig loops
@@ -96,9 +96,21 @@ final class SenseTools {
         return result;
     }
 
-    /** get-events: poll-and-drain of the shared EventBuffer with optional filter/sinceVersion. */
+    /** Last event version each driver has read. A reader that passes sinceVersion keeps its own. */
+    private static final Map<com.hyfuse.bridge.mind.Driver, Long> READ_UP_TO =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * get-events: the events this reader has not seen yet. They stay in the buffer, so the
+     * goal loop and an outside agent no longer take each other's events.
+     */
     static JsonObject getEvents(Minecraft client, JsonObject args) {
-        List<EventBuffer.Event> events = HyFuseClient.EVENT_BUFFER.drain();
+        com.hyfuse.bridge.mind.Driver reader = com.hyfuse.bridge.mind.Driver.current();
+        boolean own = args.has("sinceVersion") && args.get("sinceVersion").isJsonPrimitive();
+        long from = own ? args.get("sinceVersion").getAsLong() : READ_UP_TO.getOrDefault(reader, 0L);
+        List<EventBuffer.Event> events = HyFuseClient.EVENT_BUFFER.since(from);
+        long latest = HyFuseClient.EVENT_BUFFER.version();
+        if (!own) READ_UP_TO.put(reader, latest);
         // M3 filter:[types] — keep only events whose type is in the list.
         if (args.has("filter") && args.get("filter").isJsonArray()) {
             java.util.Set<String> wanted = new java.util.HashSet<>();
@@ -106,11 +118,6 @@ final class SenseTools {
                 wanted.add(f.getAsString());
             }
             events.removeIf(e -> !wanted.contains(e.type));
-        }
-        // M3 sinceVersion — drop events at-or-before the version.
-        if (args.has("sinceVersion") && args.get("sinceVersion").isJsonPrimitive()) {
-            long since = args.get("sinceVersion").getAsLong();
-            events.removeIf(e -> e.stateVersion <= since);
         }
         JsonArray eventsJson = new JsonArray();
         int urgent = 0;
@@ -136,6 +143,7 @@ final class SenseTools {
         result.addProperty("status", "ok");
         result.addProperty("count", eventsJson.size());
         result.addProperty("urgent", urgent);
+        result.addProperty("latestVersion", latest); // pass it back as sinceVersion
         result.add("events", eventsJson);
         return result;
     }
@@ -143,6 +151,7 @@ final class SenseTools {
     /** get-last-death: read the shared DeathMemory (latest + causeCounts + optional history). */
     static JsonObject getLastDeath(Minecraft client, JsonObject args) {
         DeathMemory memory = HyFuseClient.DEATH_MEMORY;
+        memory.open(HyFuseClient.worldDir().resolve("deaths.jsonl"));
         DeathMemory.DeathRecord last = memory.last();
         JsonObject result = new JsonObject();
         result.addProperty("status", "ok");
@@ -160,6 +169,7 @@ final class SenseTools {
         pos.addProperty("y", last.y);
         pos.addProperty("z", last.z);
         lastDeath.add("position", pos);
+        lastDeath.addProperty("dimension", last.dimension);
         if (last.message != null) lastDeath.addProperty("message", last.message);
         lastDeath.addProperty("ageSeconds", (now - last.timestamp) / 1000);
         lastDeath.addProperty("timestamp", last.timestamp);
@@ -190,6 +200,9 @@ final class SenseTools {
         return result;
     }
 
+    /** Calls that outlived the request that made them. */
+    static final com.hyfuse.bridge.mind.OperationLog OPERATIONS = new com.hyfuse.bridge.mind.OperationLog();
+
     /**
      * get-current-action: read-only telemetry of the currently running queue /
      * composite operation — kind, start time, last progress, elapsed ms, and
@@ -199,6 +212,9 @@ final class SenseTools {
      * (no legacy operation registry exists here).
      */
     static JsonObject getCurrentAction(Minecraft client, JsonObject args) {
+        if (args.has("operationId") && args.get("operationId").isJsonPrimitive()) {
+            return OPERATIONS.read(args.get("operationId").getAsString());
+        }
         return QueueTelemetry.snapshot();
     }
 
@@ -395,7 +411,7 @@ final class SenseTools {
      * global store directly — they are server-agnostic rails).
      */
     static MemoryStore storeForCurrentServer() {
-        return HyFuseClient.brainStore().storeFor(HyFuseClient.currentServerId());
+        return HyFuseClient.worldStore();
     }
 
     /**
@@ -492,7 +508,7 @@ final class SenseTools {
      */
     static JsonObject memorySummaryWithServer() {
         String serverId = HyFuseClient.currentServerId();
-        JsonObject summary = HyFuseClient.brainStore().storeFor(serverId).summary();
+        JsonObject summary = HyFuseClient.worldStore().summary();
         summary.addProperty("scope", serverId != null ? serverId: "global");
         if (serverId != null) {
             summary.addProperty("journalBytes", HyFuseClient.brainStore().journalSize(serverId));
@@ -540,6 +556,14 @@ final class SenseTools {
                     || key.equals("position")) continue;
             record.add(key, e.getValue().deepCopy());
         }
+        com.hyfuse.bridge.mind.Driver who = com.hyfuse.bridge.mind.Driver.current();
+        String wrong = com.hyfuse.bridge.mind.Mind.shape(record, who, BrainStore.dimensionOf(client),
+                com.hyfuse.bridge.agent.GoalSession.goalId());
+        if (wrong == null && "skill".equals(kind)) {
+            record.addProperty("id", com.hyfuse.bridge.mind.SkillBook.id(id));
+            wrong = com.hyfuse.bridge.mind.SkillBook.validate(record, ToolDispatcher.queueTools());
+        }
+        if (wrong != null) throw new ToolDispatcher.ToolException("RECORD_REJECTED", wrong);
         JsonObject stored = storeForCurrentServer().upsert(record);
         String persistError = storeForCurrentServer().lastPersistError();
         JsonObject result = new JsonObject();
@@ -601,7 +625,7 @@ final class SenseTools {
         if (!removed) {
             result.addProperty("error", "no record with id '" + id + "'");
         }
-        result.addProperty("totalRecords", HyFuseClient.memoryStore().summary()
+        result.addProperty("totalRecords", storeForCurrentServer().summary()
 .get("records").getAsInt());
         result.addProperty("message", removed
                 ? "Forgot memory record '" + id + "'"
@@ -649,6 +673,8 @@ final class SenseTools {
                     || key.equals("enabled")) continue;
             record.add(key, e.getValue().deepCopy());
         }
+        // Editing a survival row without its priority used to demote it to ordinary work.
+        if (!record.has("priority") && id.startsWith("survival:")) record.addProperty("priority", "safety");
         JsonObject stored = HyFuseClient.memoryStore().upsert(record);
         String persistError = HyFuseClient.memoryStore().lastPersistError();
         JsonObject result = new JsonObject();

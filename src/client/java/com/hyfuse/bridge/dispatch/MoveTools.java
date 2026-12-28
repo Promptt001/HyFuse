@@ -46,7 +46,7 @@ final class MoveTools {
     }
 
     static JsonObject dispatchBaritone(Minecraft client, String command, String action) {
-        client.player.connection.sendChat(command);
+        Baritone.command(client, command);
         JsonObject result = new JsonObject();
         result.addProperty("status", "dispatched");
         result.addProperty("action", action);
@@ -265,7 +265,7 @@ final class MoveTools {
                         Math.sqrt(target.distanceToSqr(client.player)));
                 if (dist <= distance) {
                     if (gotoActive) {
-                        client.player.connection.sendChat("#stop");
+                        Baritone.command(client, "#stop");
                         gotoActive = false;
                         lastGotoPos = null;
                     }
@@ -274,7 +274,7 @@ final class MoveTools {
                 BlockPos targetPosI = callOnClient(client, () ->
                         BlockPos.containing(target.getX(), target.getY(), target.getZ()));
                 if (!gotoActive || lastGotoPos == null || !targetPosI.equals(lastGotoPos)) {
-                    client.player.connection.sendChat("#goto "
+                    Baritone.command(client, "#goto "
                             + targetPosI.getX() + " " + targetPosI.getY() + " " + targetPosI.getZ());
                     gotoActive = true;
                     lastGotoPos = targetPosI;
@@ -284,7 +284,7 @@ final class MoveTools {
                 // Baritone walks there; next re-issue happens when it moves.
             }
         } finally {
-            client.player.connection.sendChat("#stop");
+            Baritone.command(client, "#stop");
         }
 
         BlockPos endPosI = callOnClient(client, () ->
@@ -323,14 +323,12 @@ final class MoveTools {
 
         LocalPlayer player = client.player;
         ClientLevel level = client.level;
-        Entity threat;
-        if (fromType.equalsIgnoreCase("nearest_hostile")) {
-            threat = resolveAttackTarget(level, player, "nearest_hostile");
-        } else {
-            threat = resolveAttackTarget(level, player, fromType);
-        }
+        // The entity list changes every tick, so it is only read on the client thread.
+        Entity threat = callOnClient(client, () -> resolveAttackTarget(level, player,
+                fromType.equalsIgnoreCase("nearest_hostile") ? "nearest_hostile" : fromType));
         if (threat == null) {
             JsonObject result = new JsonObject();
+            result.addProperty("ok", true);
             result.addProperty("fled", false);
             result.addProperty("reason", "no threat found");
             result.addProperty("message", fromType.equalsIgnoreCase("nearest_hostile")
@@ -353,27 +351,36 @@ final class MoveTools {
 
         // Sprint for the flee.
         boolean wasSprinting = player.isSprinting();
-        client.player.connection.sendChat("#goto " + escX + " " + escY + " " + escZ);
-        player.setSprinting(true);
-        client.options.keySprint.setDown(true);
+        callOnClient(client, () -> {
+            Baritone.command(client, "#goto " + escX + " " + escY + " " + escZ);
+            player.setSprinting(true);
+            client.options.keySprint.setDown(true);
+            return null;
+        });
         long start = System.currentTimeMillis();
         long deadline = start + timeoutMs;
         try {
             while (System.currentTimeMillis() < deadline) {
                 try { Thread.sleep(MOVE_POLL_INTERVAL_MS); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); checkCancelled(); break; }
-                if (level.getEntity(threat.getId()) == null || threat.isRemoved()) break;
-                if (Math.sqrt(threat.distanceToSqr(player)) >= minDistance) break;
+                double goal = minDistance;
+                if (callOnClient(client, () -> level.getEntity(threat.getId()) == null || threat.isRemoved()
+                        || Math.sqrt(threat.distanceToSqr(player)) >= goal)) break;
             }
         } finally {
-            client.player.connection.sendChat("#stop");
-            client.options.keySprint.setDown(false);
-            player.setSprinting(wasSprinting);
+            callOnClient(client, () -> {
+                Baritone.command(client, "#stop");
+                client.options.keySprint.setDown(false);
+                player.setSprinting(wasSprinting);
+                return null;
+            });
         }
         double finalDist = threat.isRemoved() ? minDistance :
                 Math.sqrt(threat.distanceToSqr(player));
-        boolean escaped = finalDist >= minDistance || level.getEntity(threat.getId()) == null;
+        boolean escaped = finalDist >= minDistance
+                || callOnClient(client, () -> level.getEntity(threat.getId()) == null);
 
         JsonObject result = new JsonObject();
+        result.addProperty("ok", escaped);
         result.addProperty("fled", true);
         result.addProperty("escaped", escaped);
         result.addProperty("threat", threatLabel);
@@ -407,9 +414,10 @@ final class MoveTools {
         ClientLevel level = client.level;
         BlockPos from = player.blockPosition();
 
-        JsonArray hazards = scanCorridorHazards(level, from, new BlockPos(x, y, z));
+        final double nearRoute = safeDistance;
+        JsonArray hazards = callOnClient(client, () -> scanCorridorHazards(level, from, new BlockPos(x, y, z)));
         JsonArray threats = new JsonArray();
-        if (avoidMobs) {
+        if (avoidMobs) callOnClient(client, () -> {
             for (Entity entity : level.entitiesForRendering()) {
                 if (entity == player) continue;
                 if (!(entity instanceof Enemy)) continue;
@@ -417,16 +425,17 @@ final class MoveTools {
                         player.getX(), player.getY(), player.getZ(),
                         x, y, z,
                         entity.getX(), entity.getY(), entity.getZ());
-                if (distToSegment <= safeDistance) {
+                if (distToSegment <= nearRoute) {
                     JsonObject t = new JsonObject();
                     t.addProperty("name", describeEntityForCombat(entity));
                     t.addProperty("distance", Math.round(Math.sqrt(entity.distanceToSqr(player)) * 10) / 10.0);
                     threats.add(t);
                 }
             }
-        }
+            return null;
+        });
 
-        client.player.connection.sendChat("#goto " + x + " " + y + " " + z);
+        callOnClient(client, () -> { Baritone.command(client, "#goto " + x + " " + y + " " + z); return null; });
         long deadline = System.currentTimeMillis() + timeoutMs;
         boolean arrived = false;
         while (System.currentTimeMillis() < deadline) {
@@ -436,7 +445,7 @@ final class MoveTools {
             double dz = player.getZ() - z;
             if (dx * dx + dy * dy + dz * dz <= 1.0) { arrived = true; break; }
         }
-        client.player.connection.sendChat("#stop");
+        callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
 
         JsonObject danger = new JsonObject();
         danger.add("hazardsOnRoute", hazards);
@@ -590,7 +599,7 @@ final class MoveTools {
         commands.add("#set allowBreak " + canDig);
         commands.add("#set maxFallHeight " + maxDropDown);
         for (String cmd : commands) {
-            callOnClient(client, () -> { client.player.connection.sendChat(cmd); return null; }); // T-012
+            callOnClient(client, () -> { Baritone.command(client, cmd); return null; }); // T-012
             try { Thread.sleep(60); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); checkCancelled(); break; }
         }
 
@@ -634,7 +643,7 @@ final class MoveTools {
         // below is marshalled to the client thread via callOnClient.
         // Stop any in-flight Baritone path.
         BlockPos startBlock = callOnClient(client, () -> {
-            client.player.connection.sendChat("#stop");
+            Baritone.command(client, "#stop");
             return player.blockPosition();
         });
 
@@ -672,7 +681,7 @@ final class MoveTools {
             int tx = requiredInt(tgt, "x");
             int ty = requiredInt(tgt, "y");
             int tz = requiredInt(tgt, "z");
-            callOnClient(client, () -> { client.player.connection.sendChat("#goto " + tx + " " + ty + " " + tz); return null; });
+            callOnClient(client, () -> { Baritone.command(client, "#goto " + tx + " " + ty + " " + tz); return null; });
             retried = true;
             long deadline = start + maxDurationMs;
             while (System.currentTimeMillis() < deadline) {
@@ -680,7 +689,7 @@ final class MoveTools {
                 double dx = player.getX() - tx, dy = player.getY() - ty, dz = player.getZ() - tz;
                 if (dx * dx + dy * dy + dz * dz <= 1.0) { arrived = true; break; }
             }
-            callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+            callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
         }
 
         BlockPos endBlock = callOnClient(client, () -> player.blockPosition());
@@ -783,7 +792,7 @@ final class MoveTools {
         final BlockPos shoreF = shore;
         if (shoreF != null) {
             callOnClient(client, () -> {
-                client.player.connection.sendChat("#goto " + shoreF.getX() + " " + shoreF.getY() + " " + shoreF.getZ());
+                Baritone.command(client, "#goto " + shoreF.getX() + " " + shoreF.getY() + " " + shoreF.getZ());
                 return null;
             });
         }
@@ -802,7 +811,7 @@ final class MoveTools {
         } finally {
             callOnClient(client, () -> {
                 client.options.keyJump.setDown(false);
-                client.player.connection.sendChat("#stop");
+                Baritone.command(client, "#stop");
                 return null;
             });
         }
@@ -897,7 +906,7 @@ final class MoveTools {
                         // on/in (standable), not the drop's air cell.
                         BlockPos itemPos = callOnClient(client, nearest::blockPosition);
                         callOnClient(client, () -> {
-                            client.player.connection.sendChat(
+                            Baritone.command(client,
                                     "#goto " + itemPos.getX() + " " + itemPos.getY() + " " + itemPos.getZ());
                             return null;
                         });
@@ -916,12 +925,12 @@ final class MoveTools {
                     remainingDrops = drops.size() - 1;
                     break;
                 } finally {
-                    callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+                    callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
                 }
                 remainingDrops = countDrops(level, player, radius, expected);
             }
         } finally {
-            client.player.connection.sendChat("#stop");
+            Baritone.command(client, "#stop");
         }
 
         // Inventory-delta confirmation.
@@ -994,7 +1003,7 @@ final class MoveTools {
         if (custom != null && !custom.getString().isEmpty()) followName = custom.getString();
         else if (target instanceof Player) followName = target.getName().getString();
         else followName = simpleEntityName(target);
-        client.player.connection.sendChat("#follow " + followName);
+        Baritone.command(client, "#follow " + followName);
 
         long start = System.currentTimeMillis();
         long deadline = maxDurationMs > 0 ? start + maxDurationMs : Long.MAX_VALUE;
@@ -1013,7 +1022,7 @@ final class MoveTools {
             Thread.currentThread().interrupt(); checkCancelled();
             reason = "interrupted";
         } finally {
-            if (inRange) client.player.connection.sendChat("#stop");
+            if (inRange) Baritone.command(client, "#stop");
         }
 
         double finalDist = target.isRemoved() ? -1 : Math.sqrt(target.distanceToSqr(player));
@@ -1081,7 +1090,7 @@ final class MoveTools {
         found.sort((a, b) -> Long.compare(a.distManhattan(origin), b.distManhattan(origin)));
 
         BlockPos target = found.get(0);
-        client.player.connection.sendChat("#goto " + target.getX() + " " + target.getY() + " " + target.getZ());
+        Baritone.command(client, "#goto " + target.getX() + " " + target.getY() + " " + target.getZ());
         long deadline = System.currentTimeMillis() + 45000;
         boolean arrived = false;
         try {
@@ -1095,7 +1104,7 @@ final class MoveTools {
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt(); checkCancelled();
         } finally {
-            client.player.connection.sendChat("#stop");
+            Baritone.command(client, "#stop");
         }
 
         boolean rightClicked = false;
@@ -1151,7 +1160,7 @@ final class MoveTools {
                 dx = distBlocks; dz = distBlocks; break;
         }
         BlockPos dest = origin.offset(dx, 0, dz);
-        client.player.connection.sendChat("#goto " + dest.getX() + " " + dest.getY() + " " + dest.getZ());
+        Baritone.command(client, "#goto " + dest.getX() + " " + dest.getY() + " " + dest.getZ());
 
         long start = System.currentTimeMillis();
         long deadline = start + maxDurationMs;
@@ -1178,7 +1187,7 @@ final class MoveTools {
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt(); checkCancelled();
         } finally {
-            client.player.connection.sendChat("#stop");
+            Baritone.command(client, "#stop");
         }
 
         JsonObject result = new JsonObject();
@@ -1243,13 +1252,13 @@ final class MoveTools {
                     threatsEngaged++;
                     lastTarget = simpleEntityName(threat);
                     // Path toward the threat then attack until it dies/leaves.
-                    client.player.connection.sendChat("#goto " + (int) threat.getX() + " " + (int) threat.getY() + " " + (int) threat.getZ());
+                    Baritone.command(client, "#goto " + (int) threat.getX() + " " + (int) threat.getY() + " " + (int) threat.getZ());
                     long threatDeadline = System.currentTimeMillis() + 10000;
                     while (System.currentTimeMillis() < threatDeadline) {
                         if (level.getEntity(threat.getId()) == null || threat.isRemoved() || !threat.isAlive()) break;
                         double dist = Math.sqrt(threat.distanceToSqr(player));
                         if (dist <= 3.5) {
-                            client.player.connection.sendChat("#stop");
+                            Baritone.command(client, "#stop");
                             lookAtEntity(client, threat);
                             client.gameMode.attack(player, threat);
                             player.swing(InteractionHand.MAIN_HAND);
@@ -1259,15 +1268,15 @@ final class MoveTools {
                             Thread.sleep(GUARD_POLL_INTERVAL_MS);
                         }
                     }
-                    client.player.connection.sendChat("#stop");
+                    Baritone.command(client, "#stop");
                 } else {
                     // Return to post if far away.
                     double pdx = player.getX() - post.getX();
                     double pdz = player.getZ() - post.getZ();
                     if (pdx * pdx + pdz * pdz > 4.0) {
-                        client.player.connection.sendChat("#goto " + post.getX() + " " + post.getY() + " " + post.getZ());
+                        Baritone.command(client, "#goto " + post.getX() + " " + post.getY() + " " + post.getZ());
                     } else {
-                        client.player.connection.sendChat("#stop");
+                        Baritone.command(client, "#stop");
                         returnedToPost = true;
                     }
                     Thread.sleep(GUARD_POLL_INTERVAL_MS);
@@ -1276,7 +1285,7 @@ final class MoveTools {
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt(); checkCancelled();
         } finally {
-            client.player.connection.sendChat("#stop");
+            Baritone.command(client, "#stop");
         }
 
         JsonObject result = new JsonObject();

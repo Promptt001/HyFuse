@@ -96,7 +96,7 @@ final class CombatTools {
             // timeout (live-pinned: bat 15 blocks away, 0 attacks in 20s).
             BlockPos targetPos = callOnClient(client, target::blockPosition);
             callOnClient(client, () -> {
-                client.player.connection.sendChat(
+                Baritone.command(client,
                         "#goto " + targetPos.getX() + " " + targetPos.getY() + " " + targetPos.getZ());
                 return null;
             });
@@ -123,7 +123,7 @@ final class CombatTools {
                     Math.sqrt(target.distanceToSqr(client.player)));
             approached = distanceNow <= MELEE_REACH;
             if (approached) {
-                callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+                callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
             }
 
             // ── ATTACK phase: marshalled look + attack + swing. ──
@@ -159,7 +159,7 @@ final class CombatTools {
             // Defect 2: never leave KillAura active between calls — unless
             // it was on before this call (I-126: agent_mode / operator).
             if (!keepKillAura) toggleMeteorModuleByName(client, "kill-aura", false);
-            callOnClient(client, () -> { client.player.connection.sendChat("#stop"); return null; });
+            callOnClient(client, () -> { Baritone.command(client, "#stop"); return null; });
         }
 
         // Re-evaluate target state after the loop (client-thread reads).

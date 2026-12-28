@@ -23,6 +23,8 @@ import java.util.List;
  * /hyfuse set model &lt;name&gt;
  * /hyfuse set goal &lt;goal text...&gt; -- starts a goal session
  * /hyfuse set agent_mode &lt;on|off&gt;
+ * /hyfuse set preempt &lt;on|off&gt;
+ * /hyfuse resume | answer &lt;text&gt; | confirm &lt;yes|no&gt;
  * /hyfuse reset intelligence | memory | config | all
  * </pre>
  *
@@ -45,6 +47,9 @@ public final class HyFuseCommandCore {
         switch (sub) {
             case "status": return status();
             case "stop": return stop();
+            case "resume": return resume(null);
+            case "answer": return remainder.isEmpty() ? "Usage: /hyfuse answer <text>" : resume(remainder);
+            case "confirm": return confirm(remainder);
             case "set": return set(remainder);
             case "reset": return reset(remainder);
             default: return "Unknown subcommand '" + sub + "'.\n" + usage();
@@ -61,13 +66,7 @@ public final class HyFuseCommandCore {
         if (GoalSession.current() != null) {
             GoalSession gs = GoalSession.current();
             sb.append(" | goal: \"").append(truncate(gs.goal(), 60)).append('"')
-.append(" (session ").append(gs.session()).append('/')
-              .append(GoalSession.MAX_SESSIONS()).append(')');
-            // A goal session with an idle loop used to look healthy while
-            // its sessions had already died — surface the supervisor state.
-            if (!AgentLoop.isActive() && gs.statusText() != null && !gs.statusText().isBlank()) {
-                sb.append(" | session state: ").append(truncate(gs.statusText(), 120));
-            }
+.append(' ').append(truncate(gs.statusText(), 400));
         }
         // Surface the loop's lastError too (agent-status JSON already had
         // it; /hyfuse status was silent about it).
@@ -96,21 +95,38 @@ public final class HyFuseCommandCore {
     static String stop() {
         boolean goal = GoalSession.isRunning();
         boolean loop = AgentLoop.isActive();
-        GoalSession.requestStop();
-        AgentLoop.requestStop();
         if (!goal && !loop) {
             return "Nothing to stop: no goal session or agent loop is running.";
         }
+        GoalSession.requestStop();
+        AgentLoop.requestStop();
+        // The turn cannot end while its action runs, and an action can run for minutes.
+        com.hyfuse.bridge.dispatch.ToolDispatcher.cancelCurrent();
         return "Stop requested (" + (goal ? "goal session" : "") + (goal && loop ? " + " : "")
                 + (loop ? "agent loop" : "") + "); it ends after the current iteration."
                 + " Standing processes keep running (standing-stop).";
+    }
+
+    // ── resume, answer, confirm ──────────────────────────────────────────
+
+    /** Go on with the last goal of this world, with the operator's answer when there is one. */
+    static String resume(String answer) {
+        JsonObject r = com.hyfuse.bridge.dispatch.ToolDispatcher.agentGoalResume(Minecraft.getInstance(), answer);
+        return (r.get("ok").getAsBoolean() ? "" : "Not resumed: ") + stringOf(r, "message");
+    }
+
+    static String confirm(String value) {
+        boolean yes = "yes".equalsIgnoreCase(value);
+        if (!yes && !"no".equalsIgnoreCase(value)) return "Usage: /hyfuse confirm <yes|no>";
+        JsonObject r = com.hyfuse.bridge.dispatch.ToolDispatcher.agentGoalConfirm(Minecraft.getInstance(), yes);
+        return stringOf(r, "message");
     }
 
     // ── set ──────────────────────────────────────────────────────────────
 
     static String set(String rest) {
         if (rest.isEmpty()) {
-            return "set what? /hyfuse set api-url|api-key|model|goal|agent_mode <value>";
+            return "set what? /hyfuse set api-url|api-key|model|goal|agent_mode|preempt <value>";
         }
         String[] kv = rest.split("\\s+", 2);
         String key = kv[0].toLowerCase();
@@ -121,10 +137,26 @@ public final class HyFuseCommandCore {
             case "model": return setModel(value);
             case "goal": return setGoal(value);
             case "agent_mode": case "agent-mode": case "agentmode": return setAgentMode(value);
+            case "preempt": return setPreempt(value);
             default: return "Unknown setting '" + key
-                    + "'. Valid: api-url, api-key, model, goal, agent_mode";
+                    + "'. Valid: api-url, api-key, model, goal, agent_mode, preempt";
         }
         }
+
+    /** May a survival reflex interrupt the action that is running? */
+    static String setPreempt(String value) {
+        boolean on = "on".equalsIgnoreCase(value);
+        if (!on && !"off".equalsIgnoreCase(value)) return "Usage: /hyfuse set preempt <on|off>";
+        try {
+            com.hyfuse.bridge.mind.Settings.save(com.hyfuse.bridge.HyFuseClient.settingsFile(),
+                    "safetyPreempt", new com.google.gson.JsonPrimitive(on));
+            com.hyfuse.bridge.HyFuseClient.reloadSettings();
+            return "preempt " + value.toLowerCase() + ": survival reflexes "
+                    + (on ? "may interrupt a running action." : "wait until the running action ends.");
+        } catch (Exception e) {
+            return "ERROR: could not write config/hyfuse/settings.json (" + e.getMessage() + ")";
+        }
+    }
 
     static String setApiUrl(String url) {
         if (url.isEmpty()) return "Usage: /hyfuse set api-url <url> (empty not allowed)";
@@ -292,9 +324,9 @@ public final class HyFuseCommandCore {
 
     static boolean writeConfig(JsonObject cfg) {
         try {
-            Path dir = configDir().resolve("hyfuse");
-            Files.createDirectories(dir);
-            Files.writeString(dir.resolve("agent.json"), cfg.toString());
+            // Holds the API key: whole-file replace, readable by its owner only.
+            com.hyfuse.bridge.mind.SafeFiles.writeAtomic(
+                    configDir().resolve("hyfuse/agent.json"), cfg.toString(), true);
             return true;
         } catch (Throwable t) {
             return false;
@@ -334,11 +366,15 @@ public final class HyFuseCommandCore {
         return "HyFuse commands:\n"
                 + "/hyfuse status\n"
                 + "/hyfuse stop\n"
+                + "/hyfuse resume\n"
+                + "/hyfuse answer <text>\n"
+                + "/hyfuse confirm <yes|no>\n"
                 + "/hyfuse set api-url <url>\n"
                 + "/hyfuse set api-key <key>\n"
                 + "/hyfuse set model <name>\n"
                 + "/hyfuse set goal <goal text>\n"
                 + "/hyfuse set agent_mode <on|off>\n"
+                + "/hyfuse set preempt <on|off>\n"
                 + "/hyfuse reset intelligence|memory|config|all";
     }
 }

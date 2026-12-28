@@ -69,15 +69,50 @@ public final class BrainStore {
      */
     public static String serverId(net.minecraft.client.Minecraft client) {
         try {
-            if (client == null || client.hasSingleplayerServer()
-                    || client.getCurrentServer() == null) {
-                return null;
-            }
+            if (client == null) return null;
+            if (client.hasSingleplayerServer()) return singleplayerId(client);
+            if (client.getCurrentServer() == null) return null;
             String ip = client.getCurrentServer().ip;
             return ip == null ? null : sanitizeServerId(ip);
         } catch (Throwable t) {
             return null; // never crash over an id resolution
         }
+    }
+
+    /**
+     * "sp-" and the save's name, so each singleplayer world has its own memory. The name
+     * is read by reflection: when a game update moves the method, all singleplayer worlds
+     * share one store again, and the mod still loads.
+     */
+    private static String singleplayerId(net.minecraft.client.Minecraft client) {
+        try {
+            Object server = client.getClass().getMethod("getSingleplayerServer").invoke(client);
+            Object data = server.getClass().getMethod("getWorldData").invoke(server);
+            Object name = data.getClass().getMethod("getLevelName").invoke(data);
+            String clean = sanitizeServerId(String.valueOf(name).replace(' ', '-'));
+            if (clean == null) return "sp-" + Integer.toHexString(String.valueOf(name).hashCode());
+            return "sp-" + clean;
+        } catch (Throwable moved) {
+            return "sp-world";
+        }
+    }
+
+    /** "minecraft:overworld", or "unknown" when no world is open. */
+    public static String dimensionOf(net.minecraft.client.Minecraft client) {
+        try {
+            if (client == null || client.level == null) return "unknown";
+            // ResourceKey prints as "ResourceKey[minecraft:dimension / minecraft:overworld]".
+            String key = String.valueOf(client.level.dimension());
+            int slash = key.lastIndexOf('/');
+            return (slash < 0 ? key : key.substring(slash + 1)).replace("]", "").trim();
+        } catch (Throwable t) {
+            return "unknown";
+        }
+    }
+
+    /** Folder for one world's goal, history, deaths and audit files. */
+    public Path worldDir(String worldId) {
+        return configDir.resolve("hyfuse/worlds/" + (worldId == null ? "none" : worldId));
     }
 
     /** [A-Za-z0-9.-] kept (colon port separator → '-'), lowercase, ≤64 chars. */
@@ -118,6 +153,7 @@ public final class BrainStore {
             Path file = configDir.resolve("hyfuse_memory_" + serverId + ".json");
             boolean fresh = !Files.exists(file);
             MemoryStore store = new MemoryStore(file);
+            store.keepHistoryIn(worldDir(serverId).resolve("history.jsonl"));
             if (fresh) {
                 seedFromGlobal(store);
             }
@@ -136,6 +172,12 @@ public final class BrainStore {
                 if (kindEl != null && kindEl.isJsonPrimitive()
                         && "policy".equals(kindEl.getAsString())) {
                     continue; // policies are global rails — never copied
+                }
+                // The shared store mixed every world together. Keep the record, but say
+                // that nobody has seen it here, so it is never used as a destination.
+                if (rec.has("position") && !rec.has("dimension")) {
+                    rec.addProperty("dimension", "unknown");
+                    rec.addProperty("evidence", "unverified");
                 }
                 target.upsert(rec);
             }
@@ -210,9 +252,28 @@ public final class BrainStore {
         }
     }
 
+    /**
+     * The playbook for the embedded loop. It names only tools that the loop has. Your own
+     * INTELLIGENCE.loop.md wins, then your INTELLIGENCE.md, then the packaged loop version.
+     */
+    public String readLoopPlaybook() {
+        try {
+            Path own = configDir.resolve("hyfuse/INTELLIGENCE.loop.md");
+            if (Files.exists(own)) return Files.readString(own, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            // fall through to the next one
+        }
+        if (playbookFromConfig()) return readPlaybook();
+        String packaged = readResource("/assets/hyfuse/INTELLIGENCE.loop.md");
+        return packaged != null ? packaged : readPlaybook();
+    }
+
     private String readPackagedDefault() {
-        try (InputStream in = BrainStore.class.getResourceAsStream(
-                "/assets/hyfuse/INTELLIGENCE.default.md")) {
+        return readResource("/assets/hyfuse/INTELLIGENCE.default.md");
+    }
+
+    private String readResource(String path) {
+        try (InputStream in = BrainStore.class.getResourceAsStream(path)) {
             if (in == null) {
                 return null;
             }
@@ -302,6 +363,11 @@ public final class BrainStore {
                     : defaultJournalTemplate();
             byte[] entryBytes = ("- " + timestamp + " — " + text + "\n").getBytes(StandardCharsets.UTF_8);
             long currentSize = content.getBytes(StandardCharsets.UTF_8).length;
+            if (currentSize + entryBytes.length > JOURNAL_MAX_BYTES && rotateJournal(serverId, content)) {
+                content = Files.readString(file, StandardCharsets.UTF_8);
+                currentSize = content.getBytes(StandardCharsets.UTF_8).length;
+                result.addProperty("rotated", true);
+            }
             if (currentSize + entryBytes.length > JOURNAL_MAX_BYTES) {
                 result.addProperty("ok", false);
                 result.addProperty("error", "journal_full: " + currentSize + " + " + entryBytes.length
@@ -330,6 +396,43 @@ public final class BrainStore {
             result.addProperty("error", "journal write failed: " + t.getClass().getSimpleName());
             return result;
         }
+    }
+
+    /**
+     * Make room by moving the older half of the event log (section 9) and the history
+     * (section 10) to a dated file beside the journal. Nothing is deleted. False when those
+     * sections hold too little to help.
+     */
+    private boolean rotateJournal(String serverId, String content) throws IOException {
+        StringBuilder kept = new StringBuilder();
+        StringBuilder moved = new StringBuilder();
+        java.util.List<String> section = new java.util.ArrayList<>();
+        boolean rolling = false;
+        for (String line : (content + "\n## end").split("\n", -1)) {
+            if (line.startsWith("## ")) {
+                if (rolling) {
+                    int keep = section.size() / 2; // newest first
+                    for (int i = 0; i < section.size(); i++) {
+                        (i < keep ? kept : moved).append(section.get(i)).append('\n');
+                    }
+                    section.clear();
+                }
+                rolling = line.startsWith("## 9.") || line.startsWith("## 10.");
+                if (!line.equals("## end")) kept.append(line).append('\n');
+            } else if (rolling && line.startsWith("- ")) {
+                section.add(line);
+            } else {
+                kept.append(line).append('\n');
+            }
+        }
+        if (moved.length() < 1024) return false;
+        Path archive = journalFile(serverId).resolveSibling(serverId + ".history-"
+                + java.time.LocalDate.now().toString().substring(0, 7) + ".md");
+        Files.createDirectories(archive.getParent());
+        Files.writeString(archive, moved, StandardCharsets.UTF_8,
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+        writeAtomic(journalFile(serverId), kept.toString());
+        return true;
     }
 
     /**

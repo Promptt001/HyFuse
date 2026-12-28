@@ -110,6 +110,22 @@ public final class EventBuffer {
         return drained;
     }
 
+    /**
+     * Fresh events newer than a version, left in place. Each reader keeps its own
+     * version, so one reader never takes events from another.
+     */
+    public synchronized List<Event> since(long version) {
+        evictExpired();
+        List<Event> out = new ArrayList<>();
+        for (Event e : events) if (e.stateVersion > version) out.add(e);
+        return out;
+    }
+
+    /** Version of the newest event so far. */
+    public synchronized long version() {
+        return lastStateVersion;
+    }
+
     /** Return fresh events without clearing. */
     public synchronized List<Event> peek() {
         evictExpired();
@@ -168,7 +184,8 @@ public final class EventBuffer {
                     if (onDeath != null) {
                         onDeath.accept(new DeathFacts(
                                 player.blockPosition().getX(), player.blockPosition().getY(),
-                                player.blockPosition().getZ(), cause, message));
+                                player.blockPosition().getZ(), cause, message,
+                                BrainStore.dimensionOf(client)));
                     }
                     // Arm auto-respawn — the death screen accepts a
                     // respawn request after it fully opens; 2s is comfortably
@@ -243,26 +260,29 @@ public final class EventBuffer {
     }
 
     /** Position/cause/message facts handed to the death-memory consumer. */
-    public record DeathFacts(int x, int y, int z, String cause, String message) { }
+    public record DeathFacts(int x, int y, int z, String cause, String message, String dimension) { }
 
     private void scanForHostileSpawns(Minecraft client) {
         // Nearby-hostile snapshot compare: a newly-seen hostile ⇒ entitySpawn event.
         // Radius kept small (32) so the per-5s scan stays cheap on the client thread.
-        List<String> hostilesNow = new ArrayList<>();
+        // Tracked by entity, not by type: a second zombie is a new threat.
+        java.util.Map<Integer, String> hostilesNow = new java.util.LinkedHashMap<>();
         client.level.entitiesForRendering().forEach(e -> {
             if (e instanceof Enemy && e.isAlive() && client.player != null
                     && e.distanceToSqr(client.player) < 32 * 32) {
-                hostilesNow.add(e.getType().toShortString());
+                hostilesNow.put(e.getId(), e.getType().toShortString());
             }
         });
 
-        for (String type : hostilesNow) {
-            if (!lastHostileSet.contains(type)) {
-                add("entitySpawn", type, null, null, true, null, null);
-            }
-        }
+        // One event per type and scan is enough for the rules; the message says how many.
+        java.util.Map<String, Integer> fresh = new java.util.LinkedHashMap<>();
+        hostilesNow.forEach((id, type) -> {
+            if (!lastHostileSet.contains(id)) fresh.merge(type, 1, Integer::sum);
+        });
+        fresh.forEach((type, n) -> add("entitySpawn", type, null, null, true, null,
+                n + " new, " + hostilesNow.size() + " hostile within 32 blocks"));
         lastHostileSet.clear();
-        lastHostileSet.addAll(hostilesNow);
+        lastHostileSet.addAll(hostilesNow.keySet());
     }
 
     //: ChatBuffer reference for death-message
@@ -325,5 +345,5 @@ public final class EventBuffer {
     private long lastTickMs;
     private boolean lastRaining;
     private boolean lastThundering;
-    private final java.util.HashSet<String> lastHostileSet = new java.util.HashSet<>();
+    private final java.util.HashSet<Integer> lastHostileSet = new java.util.HashSet<>();
 }

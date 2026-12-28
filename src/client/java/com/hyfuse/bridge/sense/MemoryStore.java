@@ -48,7 +48,39 @@ public final class MemoryStore {
 
     // T-104: kinds that carry durable agent state and must outlive churn.
     private static final Set<String> PROTECTED_KINDS =
-            Set.of("policy", "process", "container");
+            Set.of("policy", "process", "container", "poi", "lesson", "skill", "goal");
+
+    /**
+     * Most records of one kind. Without these, 512 chests filled the store and pushed out
+     * everything else, including the record that was being saved. They add up to less than
+     * MAX_RECORDS, so notes always have room.
+     */
+    static final Map<String, Integer> QUOTAS = Map.of("container", 200, "poi", 96, "policy", 64,
+            "lesson", 48, "process", 32, "skill", 32);
+
+    /** Places the bot cannot do without. They leave only through memory-forget. */
+    private static final Set<String> KEEP = Set.of("base", "home", "bed");
+
+    /** Replaced notes and evicted records go here, word for word; null keeps no history. */
+    private volatile Path historyFile;
+
+    public void keepHistoryIn(Path file) {
+        this.historyFile = file;
+    }
+
+    private void toHistory(String why, JsonObject record) {
+        Path target = historyFile;
+        if (target == null) return;
+        JsonObject line = new JsonObject();
+        line.addProperty("at", System.currentTimeMillis() / 1000L);
+        line.addProperty("why", why);
+        line.add("record", record);
+        try {
+            com.hyfuse.bridge.mind.SafeFiles.appendRotating(target, line, 4L << 20);
+        } catch (IOException e) {
+            lastPersistError = "history: " + e.getMessage();
+        }
+    }
 
     /** Eviction order: true -> insertion/access order (LRU) is used. */
     private final LinkedHashMap<String, JsonObject> records = new LinkedHashMap<>(16, 0.75f, true);
@@ -110,11 +142,23 @@ public final class MemoryStore {
             stored.addProperty("note", noteEl.getAsString().substring(0, MAX_NOTE_LENGTH));
         }
         stored.addProperty("lastSeen", System.currentTimeMillis() / 1000L);
-        records.put(id, stored);
-        while (records.size() > MAX_RECORDS) {
-            String victim = evictionVictim();
+        JsonObject before = records.put(id, stored);
+        String oldNote = before == null ? null : stringOf(before, "note");
+        if (oldNote != null && !oldNote.equals(stringOf(stored, "note"))
+                && !"process".equals(stringOf(before, "kind"))) {
+            toHistory("replaced", before);
+        }
+        String kind = stringOf(stored, "kind");
+        Integer quota = kind == null ? null : QUOTAS.get(kind);
+        while (quota != null && countKind(kind) > quota) {
+            String victim = oldestOf(kind, id);
             if (victim == null) break;
-            records.remove(victim);
+            toHistory("evicted", records.remove(victim));
+        }
+        while (records.size() > MAX_RECORDS) {
+            String victim = evictionVictim(id);
+            if (victim == null) break;
+            toHistory("evicted", records.remove(victim));
         }
         persist();
         return stored.deepCopy();
@@ -138,6 +182,9 @@ public final class MemoryStore {
             }
             out.add(rec.deepCopy());
         }
+        // Asking for a record by id is a use, so it moves to the young end. A listing
+        // is not: it would make every record equally young.
+        if (id != null) records.get(id);
         return out;
     }
 
@@ -147,13 +194,28 @@ public final class MemoryStore {
      * considered when every record is protected (never drop silently to zero
      * below the cap). Returns null when the map is empty.
      */
-    private String evictionVictim() {
+    private String evictionVictim(String justSaved) {
         for (Map.Entry<String, JsonObject> entry : records.entrySet()) {
             String kind = stringOf(entry.getValue(), "kind");
+            if (entry.getKey().equals(justSaved)) continue;
             if (kind == null || !PROTECTED_KINDS.contains(kind)) return entry.getKey();
         }
-        for (Map.Entry<String, JsonObject> entry : records.entrySet()) {
-            return entry.getKey();
+        for (String id : records.keySet()) {
+            if (!id.equals(justSaved) && !KEEP.contains(id)) return id;
+        }
+        return null;
+    }
+
+    private int countKind(String kind) {
+        int n = 0;
+        for (JsonObject r : records.values()) if (kind.equals(stringOf(r, "kind"))) n++;
+        return n;
+    }
+
+    private String oldestOf(String kind, String justSaved) {
+        for (Map.Entry<String, JsonObject> e : records.entrySet()) {
+            if (!e.getKey().equals(justSaved) && !KEEP.contains(e.getKey())
+                    && kind.equals(stringOf(e.getValue(), "kind"))) return e.getKey();
         }
         return null;
     }
@@ -161,8 +223,12 @@ public final class MemoryStore {
     /** Delete by id. Returns true when a record was removed. */
     public synchronized boolean forget(String id) {
         loadIfNeeded();
-        boolean removed = records.remove(id) != null;
-        if (removed) persist();
+        JsonObject gone = records.remove(id);
+        boolean removed = gone != null;
+        if (removed) {
+            toHistory("forgotten", gone);
+            persist();
+        }
         return removed;
     }
 
