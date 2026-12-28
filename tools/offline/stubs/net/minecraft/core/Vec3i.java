@@ -1,0 +1,5 @@
+package net.minecraft.core;
+import net.minecraft.client.*; import net.minecraft.client.player.*; import net.minecraft.client.multiplayer.*; import net.minecraft.core.*; import net.minecraft.world.entity.*; import net.minecraft.world.entity.player.*; import net.minecraft.world.item.*; import net.minecraft.world.inventory.*; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.*; import net.minecraft.world.level.block.state.properties.*; import net.minecraft.world.phys.*; import net.minecraft.world.*; import net.minecraft.network.chat.*; import java.util.*;
+public class Vec3i  {
+protected int x,y,z; public Vec3i(int x,int y,int z){this.x=x;this.y=y;this.z=z;} public int getX(){return x;} public int getY(){return y;} public int getZ(){return z;} public double distSqr(Vec3i o){double a=x-o.x,b=y-o.y,c=z-o.z;return a*a+b*b+c*c;} public int distManhattan(Vec3i o){return Math.abs(x-o.x)+Math.abs(y-o.y)+Math.abs(z-o.z);} public boolean equals(Object o){return o instanceof Vec3i v&&v.x==x&&v.y==y&&v.z==z;} public int hashCode(){return x*31+y*17+z;}
+}

@@ -1,0 +1,66 @@
+CraftTools.java | Incompatible conditional operand types RecipeDisplay and FurnaceRecipeDisplay
+CraftTools.java | Incompatible conditional operand types RecipeDisplay and ShapedCraftingRecipeDisplay
+CraftTools.java | Incompatible conditional operand types RecipeDisplay and ShapedCraftingRecipeDisplay
+CraftTools.java | Incompatible conditional operand types RecipeDisplay and ShapedCraftingRecipeDisplay
+CraftTools.java | Incompatible conditional operand types RecipeDisplay and ShapelessCraftingRecipeDisplay
+CraftTools.java | Incompatible conditional operand types RecipeDisplay and ShapelessCraftingRecipeDisplay
+CraftTools.java | Incompatible conditional operand types RecipeDisplay and ShapelessCraftingRecipeDisplay
+CraftTools.java | Incompatible conditional operand types SlotDisplay and SlotDisplay.TagSlotDisplay
+CraftTools.java | SlotDisplay.Composite cannot be resolved to a type
+CraftTools.java | SlotDisplay.ItemSlotDisplay cannot be resolved to a type
+CraftTools.java | SlotDisplay.ItemStackSlotDisplay cannot be resolved to a type
+CraftTools.java | SlotDisplay.ItemStackSlotDisplay cannot be resolved to a type
+CraftTools.java | SlotDisplay.WithRemainder cannot be resolved to a type
+CraftTools.java | The method accountSimpleStack(ItemStack) is undefined for the type StackedItemContents
+CraftTools.java | The method canCraft(StackedItemContents) is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method canCraft(StackedItemContents) is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method canCraft(StackedItemContents) is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method count() is undefined for the type ItemStackTemplate
+CraftTools.java | The method count() is undefined for the type ItemStackTemplate
+CraftTools.java | The method create() is undefined for the type ItemStackTemplate
+CraftTools.java | The method display() is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method display() is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method display() is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method display() is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method display() is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method display() is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method display() is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method fromLevel(ClientLevel) is undefined for the type SlotDisplayContext
+CraftTools.java | The method getCollections() is undefined for the type ClientRecipeBook
+CraftTools.java | The method getRecipeBook() is undefined for the type LocalPlayer
+CraftTools.java | The method getRecipes() is undefined for the type RecipeCollection
+CraftTools.java | The method height() is undefined for the type ShapedCraftingRecipeDisplay
+CraftTools.java | The method id() is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method id() is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method id() is undefined for the type RecipeDisplayEntry
+CraftTools.java | The method ingredient() is undefined for the type FurnaceRecipeDisplay
+CraftTools.java | The method ingredients() is undefined for the type ShapedCraftingRecipeDisplay
+CraftTools.java | The method ingredients() is undefined for the type ShapedCraftingRecipeDisplay
+CraftTools.java | The method ingredients() is undefined for the type ShapelessCraftingRecipeDisplay
+CraftTools.java | The method ingredients() is undefined for the type ShapelessCraftingRecipeDisplay
+CraftTools.java | The method ingredients() is undefined for the type ShapelessCraftingRecipeDisplay
+CraftTools.java | The method result() is undefined for the type RecipeDisplay
+CraftTools.java | The method result() is undefined for the type RecipeDisplay
+CraftTools.java | The method tag() is undefined for the type SlotDisplay.TagSlotDisplay
+CraftTools.java | The method width() is undefined for the type ShapedCraftingRecipeDisplay
+CraftTools.java | The method width() is undefined for the type ShapedCraftingRecipeDisplay
+CraftTools.java | The type Holder is not generic; it cannot be parameterized with arguments <Item>
+CraftTools.java | The type Holder is not generic; it cannot be parameterized with arguments <Item>
+CraftTools.java | The type TagKey is not generic; it cannot be parameterized with arguments <Item>
+HyFuseClient.java | The method isEmpty() is undefined for the type JsonObject
+InteractTools.java | HEAD cannot be resolved or is not a field
+InteractTools.java | PART cannot be resolved or is not a field
+InventoryTools.java | CONSUMABLE cannot be resolved or is not a field
+InventoryTools.java | EQUIPPABLE cannot be resolved or is not a field
+InventoryTools.java | EQUIPPABLE cannot be resolved or is not a field
+InventoryTools.java | The method consumeTicks() is undefined for the type Consumable
+InventoryTools.java | The method slot() is undefined for the type Equippable
+InventoryTools.java | The method slot() is undefined for the type Equippable
+InventoryTools.java | The method slot() is undefined for the type Equippable
+WorldTools.java | FULL cannot be resolved or is not a field
+WorldTools.java | The method getChunkSource() is undefined for the type ClientLevel
+WorldTools.java | The method getSections() is undefined for the type ChunkAccess
+WorldTools.java | The method getSections() is undefined for the type ChunkAccess
+WorldTools.java | The method getSectionsCount() is undefined for the type ClientLevel
+WorldTools.java | The method hasOnlyAir() is undefined for the type LevelChunkSection
+WorldTools.java | The method maybeHas(Predicate<BlockState>) is undefined for the type LevelChunkSection
