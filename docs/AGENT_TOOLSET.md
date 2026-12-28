@@ -10,7 +10,7 @@
 > (policies), repetition (standing processes), and manual real-time control
 > are deliberately *not* the LLM's job.
 
-## Ring 1 — Lean agent set (34 tools, default exposure)
+## Ring 1 — Lean agent set (35 tools, default exposure)
 
 ### Sense & orient (3)
 - `get-agent-snapshot` — one-call brain refresh; absorbs 4 standalone tools
@@ -46,9 +46,9 @@
 - `deposit-items` — haul-home-and-store half of the mining loop
 - `withdraw-items` — restock from base chests (T4.9 re-add)
 
-### Autonomy & memory (6)
+### Autonomy & memory (7)
 - `memory-save` / `memory-read` — persistent facts (base, hazards, waypoints)
-- `journal-append` — session continuity, event log (T4.9 re-add)
+- `journal-append` / `journal-read` — session continuity, event log
 - `policy-save` — install-a-reflex; shrinks future deliberation
 - `standing-start` — run goal cycles without LLM round-trips
 - `standing-status` — observe installed reflexes (T4.9 re-add)

@@ -69,6 +69,14 @@ tool-call-capable — pick a model with native function calling.
 
 Point your MCP client at `http://127.0.0.1:25581/mcp` (Streamable HTTP
 transport). `tools/list` returns all 84 tools with full JSON Schemas.
+Small models do better at `http://127.0.0.1:25581/mcp/lean`: the same server
+with about 40 of the tools (OpenAPI: `/mcp/lean/openapi.json`).
+
+Give an unattended agent its own token with `-Dhyfuse.agent.token=<token>`.
+Its actions go through the guard in `config/hyfuse/settings.json`; the operator
+token is not affected. A call that takes longer than `-Dhyfuse.mcp.waitMs`
+(default 280000) answers `still_running` with an `operationId`; read the result
+later with `get-current-action`.
 
 ### Option C — no brain at all: drive it yourself
 
@@ -76,7 +84,7 @@ The embedded agent loop needs `config/hyfuse/agent.json`:
 
 ```json
 { "url": "https://api.openai.com/v1/chat/completions",
-  "apiKey": "sk-...", "model": "gpt-4o", "maxIterations": 8 }
+  "apiKey": "sk-...", "model": "gpt-4o", "contextWindow": 128000 }
 ```
 
 Then in game, at the keyboard (these are local-only commands — they never
@@ -87,7 +95,9 @@ travel over MCP):
 /hyfuse status
 ```
 
-The loop decomposes the goal into tool calls, executes them, and reports.
+The loop works until the inventory proves the goal, or until it is blocked,
+stalls, or has used its budget. `/hyfuse status` says which. `/hyfuse resume`
+goes on from there.
 `/hyfuse set agent_mode on` arms KillAura and the reactive defense rows
 (auto-eat, flee at low health, water escape) while it works.
 

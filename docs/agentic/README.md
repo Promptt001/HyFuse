@@ -10,7 +10,7 @@ changed. Start with the audit, then the OpenWebUI guide.
 | [openwebui/hyfuse_operator_system_prompt.txt](openwebui/hyfuse_operator_system_prompt.txt) | Paste-ready OpenWebUI system prompt for the model that drives HyFuse (Relay Forge turn rules + CHE memory habits, adapted) |
 | [BRAIN_V2_DESIGN.md](BRAIN_V2_DESIGN.md) | Proposed CHE-inspired memory for the in-game agent: resume capsule in the snapshot, typed goal/task/lesson records, auto-notes, journal rotation, one memory router |
 | [patches/](patches/README.md) | Eight proposal patches (P-01…P-08) with generators; unbuilt, partly verified offline |
-| [verify/](verify/run_offline_checks.sh) | Offline harness: compiles the real agent/registry/memory classes against stubs and runs the Minecraft-free suites plus two bug reproductions |
+| [tools/offline](../../tools/offline/run.sh) | Offline check: compiles the whole mod against stand-ins for the game and runs every suite, plus the client body test |
 
 Canonical, maintained state (tasks, issues, decisions, evidence) lives in the
 workspace memory one level above the repository: `../../../CHE.md` and

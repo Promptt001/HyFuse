@@ -98,7 +98,7 @@ HyFuse/
 
 ### `sense` — perception + reflexes (1,334 lines)
 - **`EventBuffer`**: real-time event queue (damage, food, oxygen, death,
-  weather, **entitySpawn — hostiles only**). Drains on read.
+  weather, **entitySpawn — hostiles only**). Readers keep their own position (`since`).
 - **`PolicyEngine`** (334): reactive policy rows `{id, trigger, threshold,
   action, args, cooldownMs, enabled}` → fires a bounded action-tool rail.
   Seeds: `survival:eat/flee/oxygen/death-audit` enabled; `aggressive:killaura`
@@ -117,9 +117,9 @@ HyFuse/
 - **`AgentLoop`** (455): the embedded LLM loop (OpenAI-compatible via
   `agent.json`). Plain run + goal-mode run (goal seed = playbook + memory
   digest + snapshot + goal + decomposition directive).
-- **`GoalSession`** (187): bounded goal supervisor — up to 5 sessions ×
-  maxIterations (default 8), carry-over summaries, `goalMet` = a session ends
-  in a plain-text reply with no tool calls and no error.
+- **`GoalSession`**: works one goal in one conversation until `mind.GoalRun`
+  ends it: met, blocked, stalled, out of budget, stopped, needs operator, error.
+  Saves `worlds/<id>/goal.json` every turn; resume, answer and confirm use it.
 - **`AgentMode`** (168): reflect posture. `on` = KillAura enable (best-effort,
   Meteor-optional) + 3 reflect policy rows (`reflect:escape-water` oxygen≤12,
   `reflect:low-health` entityHurt≤12 flee, `reflect:hostile` entitySpawn →
@@ -127,6 +127,18 @@ HyFuse/
 - **`HyFuseCommandCore`** (326): Minecraft-free parse/route for `/hyfuse`
   (status; set api-url|api-key|model|goal|agent_mode; reset
   intelligence|memory|config|all). Writes `config/hyfuse/agent.json`.
+
+### `mind` — rules without Minecraft
+Everything here is tested offline (`GoalRunTest`, `MindTest`).
+- **`GoalSpec`** / **`GoalRun`**: checks the game can answer; budgets, stall and endings.
+- **`ActionGuard`** + **`Settings`** + **`Driver`**: who asks, and what they may do.
+- **`Mind`**: what a memory record may claim, recall for a goal, lessons that earn trust.
+- **`SkillBook`**: saved task lists; trusted after 3 wins in 2 places.
+- **`ContextBudget`**: cuts old turns so that the request fits the model.
+- **`OperationLog`**, **`SafeFiles`**, **`WorldFacts`**: long calls, atomic files, game state.
+
+Two more classes in `dispatch`: **`Baritone`** is the only sender of `#` commands, and
+**`WorldSense`** reads the live world into `WorldFacts`.
 
 ### `chat` — social surface (193 lines)
 - **`ChatBuffer`**: chat read (drain/peek), **<200 chars send guard**.

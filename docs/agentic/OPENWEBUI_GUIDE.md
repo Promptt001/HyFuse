@@ -25,7 +25,7 @@ This guide covers three things:
 | Model | Strong native tool-calling model, context ≥ 32k tokens | All 84 tool schemas go out with every request: `tools/list` is 63 KB of JSON (measured 2026-10-24 from the real registry class), roughly 16-18k tokens; the 34-tool Ring-1 set is estimated at about 6k. |
 | Temperature | 0.2-0.4 | Fewer invented arguments. |
 | System prompt | Paste the whole of `hyfuse_operator_system_prompt.txt` | OpenWebUI fills `{{CURRENT_DATETIME}}`, `{{CURRENT_WEEKDAY}}`, `{{CURRENT_TIMEZONE}}`. |
-| HTTP timeout | Make sure OpenWebUI's tool-request timeout is ≥ 300 s | HyFuse holds a tool call open for up to 300 s (`TOOL_CALL_TIMEOUT_MS`). The general setting is `AIOHTTP_CLIENT_TIMEOUT`; check the exact variable for your OpenWebUI version (open question Q-105 in CHE). |
+| HTTP timeout | Make sure OpenWebUI's tool-request timeout is ≥ 300 s | HyFuse holds a tool call open for up to 280 s (`-Dhyfuse.mcp.waitMs`), then answers `still_running` and the action goes on. The general setting is `AIOHTTP_CLIENT_TIMEOUT`; check the exact variable for your OpenWebUI version (open question Q-105 in CHE). |
 
 Networking checklist (from the README): bind flag, firewall, port forward or
 VPN, same token on both sides, TLS reverse proxy for hosted front-ends.

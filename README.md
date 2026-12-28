@@ -125,7 +125,7 @@ curl http://<client IP>:25581/mcp \
 Prefer OpenAPI? The same server mirrors every tool as REST:
 
 ```bash
-# Full OpenAPI 3.1 spec — 83 paths
+# Full OpenAPI 3.1 spec — 84 paths
 curl http://127.0.0.1:25581/mcp/openapi.json
 
 # Call a tool directly
@@ -251,7 +251,12 @@ so a remote agent can never reconfigure its own brain:
 | `/hyfuse set api-url <url>` | Set the LLM endpoint (OpenAI-compatible) |
 | `/hyfuse set api-key <key>` | Set the API key |
 | `/hyfuse set model <name>` | Set the model name |
-| `/hyfuse set goal <text>` | Start a bounded goal session — the agent decomposes and executes |
+| `/hyfuse set goal <text>` | Start a goal. The game checks when it is met; the model's word does not count |
+| `/hyfuse stop` | Stop the goal and the action it is running |
+| `/hyfuse resume` | Go on with the last goal of this world, also after a restart |
+| `/hyfuse answer <text>` | Answer the agent's question and go on |
+| `/hyfuse confirm yes/no` | Say whether something the game cannot check, such as a building, is done |
+| `/hyfuse set preempt on/off` | May a survival reflex interrupt a running action? Default off |
 | `/hyfuse set agent_mode on/off` | KillAura armed + reactive defense rows / disarmed |
 | `/hyfuse reset intelligence` | Delete the operator playbook (packaged default applies) |
 | `/hyfuse reset memory` | Delete this server's memory + journal |
@@ -282,7 +287,10 @@ game client:
 
 | File | Purpose |
 |---|---|
-| `agent.json` | Embedded agent loop: `url`, `apiKey`, `model`, `maxIterations` (default 8). Absent = agent disabled. |
+| `agent.json` | Embedded agent loop: `url`, `apiKey`, `model`. Optional: `contextWindow` (default 32000 tokens; set it to what your model has), `goalTurns` (40), `goalMinutes` (60), `goalTokens` (500000), `goalDeaths` (2), `toolWaitMs`, `maxIterations` (for `agent-start`, default 8). Absent = agent disabled. |
+| `settings.json` | Operator rules, all optional: `safetyPreempt` (false), `criticalFood` (6), `maxDistanceFromHome` (3000; 0 = no limit), `allowedCommands` (`home`, `bed`, `spawn`), `protectedItems`, `allowBreakProperty` (false), `allowPvp` (false). They bind the embedded agent, standing processes and callers with the agent token. A person is never refused. |
+| `INTELLIGENCE.loop.md` | Your own playbook for the embedded agent. Without it: your `INTELLIGENCE.md`, then the packaged one. |
+| `worlds/<id>/` | Per world: `goal.json`, `attempts.jsonl`, `audit.jsonl` (every action, who asked, what came of it), `deaths.jsonl`, `history.jsonl` (replaced and evicted memory). Singleplayer worlds have the id `sp-<name>`. |
 | `INTELLIGENCE.md` | The operator-edited playbook served to the agent; packaged default if missing. |
 | `hyfuse_memory_<serverId>.json` | Persistent per-server memory (512 records). NOTE: this and the global `config/hyfuse_memory.json` live directly under `config/`, NOT under `config/hyfuse/`. |
 | `journals/<serverId>.md` | Per-server journal: identity, facts, roster, plans, event log. |
@@ -294,7 +302,7 @@ export JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64   # JDK 25 required for MC 2
 ./gradlew build
 ```
 
-The jar lands in `build/libs/hyfuse-<version>.jar`. Nineteen Java smoke suites
+The jar lands in `build/libs/hyfuse-<version>.jar`. The Java smoke suites
 (84-tool registry pin, handler parity, slot maps, craft resolution, queue,
 sensing, send-chat guard, playbook, agent loop, goal sessions, OpenAPI
 parity, transport contracts, persistence, lane routing, live-fix regressions,
